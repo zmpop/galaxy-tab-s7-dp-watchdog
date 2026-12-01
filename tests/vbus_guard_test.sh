@@ -54,7 +54,7 @@ extract() {
         inside && /^}$/ { exit }
     ' "$SV"
 }
-for f in ext_vbus_ok vbus_evidence dp_pclk video_real_streaming vbus_lost_mid_restore restore_video; do
+for f in ext_vbus_ok vbus_evidence dp_pclk video_real_streaming vbus_lost_mid_restore restore_video soft_restore; do
     body=$(extract "$f")
     [ -n "$body" ] || { echo "FATAL: could not extract $f - did screenvid.sh change shape?"; exit 1; }
     eval "$body"
@@ -101,7 +101,8 @@ bad()  { FAIL=$((FAIL+1)); echo "  FAIL  $1"; }
 check(){ if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 # writes, in order, as a single space-separated string
 writes() { cat "$ECHOLOG" 2>/dev/null | tr '\n' ' '; }
-hpd_writes() { grep -c '^[01]$' "$ECHOLOG" 2>/dev/null || echo 0; }
+# printf, not echo: the echo() wrapper would record its own output as a write
+hpd_writes() { local n; n=$(grep -c "^[01]$" "$ECHOLOG" 2>/dev/null); printf '%s\n' "${n:-0}"; }
 
 setup() {  # setup <usb_online|MISSING> [guard] [STUB_ON]
     rm -f "$EXT_VBUS"
@@ -196,7 +197,9 @@ echo
 # ---- C. static invariants (the regression class) ------------------------
 echo "C  static invariants"
 n_hpd=$(grep -c '> *"\$HPD_NODE"' "$SV")
-check "hpd writes are the 4 intended sites (cut, replug raise, rung 2, re-pin)" '[ "$n_hpd" = "4" ]'
+check "hpd writes are the 5 intended sites (cut, replug raise, rung 2, re-pin, failsafe handback)" '[ "$n_hpd" = "5" ]'
+check "soft_restore never writes hpd (that is the 17:36 panic path)" \
+    '! printf "%s" "$(extract soft_restore)" | grep -q "> .*HPD_NODE"'
 check "cut_video really writes hpd=0 (v1.7.0 had deleted this - the v1.11.0 bug)" \
     'printf "%s" "$(extract cut_video)" | grep -q "echo 0 > \"\$HPD_NODE\""'
 check "cut_video never writes hpd=1 (raising HPD is restore's job, VBUS-gated)" \
@@ -291,6 +294,41 @@ cut_setup 0 1 1; rm -f "$HPD_NODE"
 cut_video; rc=$?
 check "debugfs node missing -> rc=1"         '[ "$rc" -eq 1 ]'
 : > "$HPD_NODE"
+echo
+
+# ---- F. soft_restore(): the no-VBUS, screen-ON path (v1.11.1) -----------
+# The regression: with the screen on and no external VBUS the daemon used to do
+# nothing at all, forever. On a tablet whose only display is the external sink
+# that is a dead device (measured 2026-12-02 00:15-00:53, reboot required).
+echo "F  soft_restore(): screen ON + no external VBUS must still try"
+soft_next=0
+soft_setup() {  # soft_setup <STUB_ON>
+    setup 0 1 "$1"
+    soft_next=0
+}
+soft_setup 1
+soft_restore; rc=$?
+check "link already back -> rc=0"                 '[ "$rc" -eq 0 ]'
+check "released the port first (dual), nothing else" '[ "$(writes)" = "dual " ]'
+check "no hpd write in the soft path"             '[ "$(hpd_writes)" = "0" ]'
+
+soft_setup afterreplug
+soft_restore; rc=$?
+check "kernel re-streams by itself -> rc=0"       '[ "$rc" -eq 0 ]'
+check "still no hpd write"                        '[ "$(hpd_writes)" = "0" ]'
+check "log says it came back on its own"          'grep -q "came back on its own" "$STUB_LOG"'
+
+soft_setup 0
+soft_restore; rc=$?
+check "never recovers -> rc=1 (caller counts it)"  '[ "$rc" -eq 1 ]'
+check "replug ladder ran: dual, sink, dual"        '[ "$(writes)" = "dual sink dual " ]'
+check "still no hpd write on the failing path"     '[ "$(hpd_writes)" = "0" ]'
+check "log says FAILED"                            'grep -q "soft restore FAILED" "$STUB_LOG"'
+
+# rate limit: 10s between attempts, otherwise a blind device would spin
+soft_restore; rc=$?
+check "second call inside the 10s window -> rc=1"  '[ "$rc" -eq 1 ]'
+check "rate limit performs no writes"              '[ "$(writes)" = "dual sink dual " ]'
 echo
 
 echo "=== result: $PASS passed, $FAIL failed ==="

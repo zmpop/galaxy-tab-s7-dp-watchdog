@@ -367,3 +367,70 @@ adb shell su -c 'tail -6 /data/adb/tpdp/log'   # 应出现 switch: master switch
 `service.sh` 的 `apply_enabled()` 会在一个轮询周期内完成：三个守护退出 → 释放
 `sink_gate`、`port_type` 写回 `dual` → 清 `video_off`（仅在确有外部供电时才抬 HPD）→
 像素时钟上限恢复原值。写回 `ENABLED=1` 后 3 秒内全部恢复，无需重启。
+
+---
+
+## 十三、2026-12-02 定案：外接屏变黑、唤不回来，只能重启
+
+### 现象
+
+- 平板还在放视频声音，触摸正常，电源键能把系统从 Dozing 唤醒（`mWakefulness=Awake`）；
+- 外接显示器**始终黑屏**，`dumpsys display` 里只剩 `mDisplayId=0`，外接屏整个从
+  DisplayManager 消失；
+- 重启后一切恢复。
+
+关键前提：**这台平板没有内置屏**，外接显示器是唯一画面。所以"外接屏黑"= 整机黑。
+
+### 日志证据
+
+```
+00:15:57 [video] vbus: external VBUS gone (usb/online=0 otg=0 role=source ma=-704)
+                 - holding the link down, engaging the sink gate ...
+00:15:58 [otgcut] external VBUS gone - cutting the tablet 5V boost (ma=-1596)
+00:43:07 [video] cut drifted while the screen is off (pclk=537260) - re-cutting
+00:43:09 [video] video cut confirmed via hpd=0 (pclk=0)
+            ← 此后 10 分钟：一条 restore 行都没有
+```
+
+### 根因：两个"保护"互相把用户锁死
+
+1. **`screenvid` 的空分支**。v1.7.0 的主循环里：
+
+   ```sh
+   if [ "$vbus_ok_now" = "0" ] && [ "$want" = "on" ]; then
+       # unpowered: last_want is left alone on purpose ...
+       :
+   ```
+
+   `last_want` 故意不更新 → 以后连 `restore` 都不会再被触发。设计假设是
+   "没有外部供电就别碰链路，等 PD 回来"，在普通平板上这只是"外接屏暂时没画面"。
+   在这台机器上，它就是**永久黑屏**。
+
+2. **`otgcut` 只看 VBUS 不看屏幕**。屏幕亮着它照样 5Hz 压 `otg/online=0`：
+   靠平板 5V 供电的接收端直接断粮，链路自然回不来，VBUS 也就永远不会回来——
+   自锁。
+
+### 修复（v1.11.1）
+
+| 位置 | 改动 |
+|---|---|
+| `otgcut.sh` | 每 ~2s 查 `dumpsys power mWakefulness`，**只有 Asleep/Dozing 才切断**；读不到状态按"亮屏"处理；屏幕一醒立刻释放 |
+| `screenvid.sh` | 新增 `soft_restore()`：`port_type=dual` 还 Source 能力 → 等内核自己重断言 HPD → 不行再虚拟拔插；**全程不写 `hpd=1`**（17:36 panic 路径） |
+| `screenvid.sh` | `vbus_cut` / `MARKER` / sink 闸门只在**屏幕关着**时置位，亮屏时只记日志 |
+| `screenvid.sh` | `RESTORE_MAX_FAIL=5`：软恢复连续失败 5 次 → 写 `video.disabled`，本次开机停用切断，把画面留给用户 |
+
+### 排查同类问题的三个动作
+
+```bash
+# 1. 外接屏到底还在不在（比 DP 连接器状态更权威）
+adb shell su -c 'dumpsys display | grep -c DisplayDeviceInfo'
+
+# 2. 模块是不是在"等供电"
+adb shell su -c 'grep -E "vbus:|soft restore|NOT holding" /data/adb/tpdp/log | tail -20'
+
+# 3. 端口现在是谁在供电
+adb shell su -c 'cat /sys/class/power_supply/usb/online /sys/class/power_supply/otg/online /sys/class/typec/port0/power_role'
+```
+
+`usb/online=0` + `role=source` + `ma=-1000` 上下 = 平板在反供接收端，这时任何
+"断 5V" 的动作都等于拔显示器电源。

@@ -122,6 +122,9 @@ TYPEC_PORT=/sys/class/typec/port0
 POLL_TICKS_ON=15        # while video is ON:  full poll every 15 ticks (s)
 POLL_TICKS_OFF=3        # while video is OFF: full poll every 3 ticks (s)
 VIDEO_MAX_FAIL=5        # consecutive cut failures -> stop cutting (keep ON)
+RESTORE_MAX_FAIL=5      # v1.11.1: consecutive restore failures with the screen
+                        # ON -> stop cutting for this boot (a dark external sink
+                        # is a dark DEVICE on a tablet without an internal panel)
 RESTORE_RETRY_TICKS=10  # retry interval for a failed restore (s)
 CUT_REPIN=15            # v1.11.0: while the cut holds, re-write hpd=0 every N s
 CUT_LEVER=1             # v1.11.0: 1 = really cut via hpd=0 (0 = observe only)
@@ -314,6 +317,22 @@ screen_want() {
     esac
 }
 
+# v1.11.1: cached screen state for the 1s control path. `dumpsys power` is a
+# binder round trip into system_server - calling it on every tick would be a
+# fork+binder storm, and the answer cannot change faster than 3s in any way
+# that matters here. Sets SCREEN_ST (never echo it: a command substitution
+# would run in a subshell and lose the cache).
+SCREEN_ST=unknown
+scr_cache_ts=0
+screen_state() {
+    local now
+    now=$(date +%s)
+    if [ $(( now - scr_cache_ts )) -ge 3 ]; then
+        SCREEN_ST=$(screen_want)
+        scr_cache_ts=$now
+    fi
+}
+
 # ---- actions -------------------------------------------------------------
 
 cut_video() {
@@ -364,6 +383,63 @@ cut_video() {
     # which is the safe failure mode. No marker here - the link is still live.
     refresh_actual
     log "cut FAILED after 3 hpd=0 writes (status=$ACT_ST enabled=$ACT_EN pclk=$(dp_pclk))"
+    return 1
+}
+
+# v1.11.1: the "screen is ON but the sink is dark and there is no external
+# VBUS" path used to be a deliberate no-op, and that is what left this tablet
+# blind on 2026-12-02:
+#   00:15:57 external VBUS gone  -> vbus_cut, MARKER touched, "holding the link
+#                                   down"; otgcut started holding otg/online=0
+#                                   at 5 Hz, so the sink lost its 5V supply
+#   00:42:16 the user woke the tablet (this device has NO internal panel - the
+#           external sink is the only screen), restore left the picture off and
+#           went back to sleep; the log shows no restore line at all
+#   00:53 the tablet had to be rebooted to get a picture back
+# On a normal tablet a dark external sink still leaves a usable device. Here it
+# does not, so "hands off until PD returns" is not an acceptable answer.
+# What is still NOT allowed: echo 1 > hpd. That is the 17:36 panic write
+# (re-stream with no external supply). Everything else that has ever moved this
+# link is allowed, cheapest first:
+#   1. hand the port back to dual (Source capability returns, so a sink that
+#      lives off the tablet's own 5V can boot again) + wait for the kernel to
+#      re-assert HPD by itself
+#   2. port_type sink->dual virtual replug - measured to bring the picture back
+#      in ~1s, and what the four verified PD pull tests ended on
+soft_next=0
+soft_restore() {
+    local i=0 now
+    now=$(date +%s)
+    [ "$now" -lt "${soft_next:-0}" ] && return 1     # rate limit: 10s between tries
+    soft_next=$(( now + 10 ))
+
+    echo dual > "$TYPEC_PORT/port_type" 2>/dev/null
+    log "soft restore: screen ON, sink dark, no external VBUS ($(vbus_evidence)) - port left dual, NO hpd write; waiting for the sink to power itself"
+    while [ $i -lt 4 ]; do
+        sleep 1
+        refresh_actual
+        if video_actual_on; then
+            log "soft restore: link came back on its own (pclk=$(dp_pclk))"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+
+    log "soft restore: still dark (status=$ACT_ST enabled=$ACT_EN pclk=$(dp_pclk)) - port_type virtual replug"
+    echo sink > "$TYPEC_PORT/port_type" 2>/dev/null
+    sleep 2
+    echo dual > "$TYPEC_PORT/port_type" 2>/dev/null
+    i=0
+    while [ $i -lt 6 ]; do
+        sleep 1
+        refresh_actual
+        if video_actual_on; then
+            log "soft restore: video back via port_type replug (pclk=$(dp_pclk))"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    log "soft restore FAILED (status=$ACT_ST enabled=$ACT_EN pclk=$(dp_pclk)) - will retry"
     return 1
 }
 
@@ -579,6 +655,7 @@ feed_retry=0
 vbus_notice=0
 vbus_wait=0
 vbus_cut=0
+restore_fail=0
 # seed the stabiliser so the very first poll is trusted: otherwise a daemon
 # start while VBUS is present would log a bogus "VBUS gone" edge.
 vbus_gone_n=0
@@ -622,15 +699,28 @@ while true; do
         if [ "$vbus_cut" != "1" ]; then
             vbus_cut=1
             vbus_resume=0
-            touch "$MARKER"
-            echo off > "$STATE_FILE"
-            log "vbus: external VBUS gone ($(vbus_evidence)) - holding the link down, engaging the sink gate so the tablet cannot feed the screen"
+            screen_state
+            if [ "$SCREEN_ST" = "off" ]; then
+                touch "$MARKER"
+                echo off > "$STATE_FILE"
+                log "vbus: external VBUS gone ($(vbus_evidence)) - screen is OFF, holding the link down and gating the sink so the tablet cannot feed the screen"
+            else
+                # v1.11.1: do NOT mark a cut while the screen is on. On this
+                # device the external sink is the only display; holding the link
+                # down here is indistinguishable from pulling the cable.
+                rm -f "$MARKER"
+                log "vbus: external VBUS gone ($(vbus_evidence)) - screen is ON, NOT holding the link down (a dark sink is a dark device here)"
+            fi
             gate_next=0
         fi
         # Engage after GATE_STRIKES consecutive polls, then re-pin every
         # GATE_REASSERT seconds: the kernel re-arms Source capability on its
         # own, and that is exactly what keeps the screen powered today.
-        if [ "$SINK_GATE" = "1" ] && [ "${vbus_gone_n:-0}" -ge "$GATE_STRIKES" ] && ! gate_in_grace; then
+        # v1.11.1: only while the screen is off - pinning sink takes the port's
+        # Source capability away, which starves a bus-powered sink.
+        screen_state
+        if [ "$SINK_GATE" = "1" ] && [ "$SCREEN_ST" = "off" ] && \
+           [ "${vbus_gone_n:-0}" -ge "$GATE_STRIKES" ] && ! gate_in_grace; then
             _now=$(date +%s)
             if ! gate_is_on; then
                 gate_engage
@@ -753,9 +843,41 @@ while true; do
     fi
 
     if [ "$vbus_ok_now" = "0" ] && [ "$want" = "on" ]; then
-        # unpowered: last_want is left alone on purpose so the health check runs
-        # as soon as PD is back and settled
-        :
+        # v1.11.1: screen ON with no external VBUS used to be a deliberate no-op
+        # ("wait for PD"). On a tablet whose only display is the external sink
+        # that is a dead end: the user is blind and nothing ever retries. Try
+        # the VBUS-free half of the restore ladder instead, and give up on the
+        # cut entirely if it keeps failing.
+        refresh_actual
+        if video_actual_on; then
+            if [ -f "$MARKER" ]; then
+                rm -f "$MARKER"
+                echo on > "$STATE_FILE"
+                log "vbus: screen on and video up without external VBUS - clearing the cut marker"
+            fi
+            restore_fail=0
+            last_want=$want
+        elif link_present; then
+            if soft_restore; then
+                restore_fail=0
+                last_want=$want
+                slow=0
+                rm -f "$MARKER"
+                echo on > "$STATE_FILE"
+            else
+                restore_fail=$(( ${restore_fail:-0} + 1))
+                [ -f "$MARKER" ] && rm -f "$MARKER"
+                log "soft restore failure $restore_fail/$RESTORE_MAX_FAIL (screen on, no external VBUS)"
+                if [ "$restore_fail" -ge "$RESTORE_MAX_FAIL" ]; then
+                    echo "external sink stayed dark with no external VBUS after $restore_fail restores" > "$DISABLED"
+                    log "!! video switching DISABLED for this boot - the cut is what leaves this device without a screen; video left ON by design"
+                    rm -f "$MARKER"
+                    echo on > "$STATE_FILE"
+                    ext_vbus_ok && echo 1 > "$HPD_NODE" 2>/dev/null
+                    exit 0
+                fi
+            fi
+        fi
     elif [ "${vbus_resume:-0}" != "0" ]; then
         # settle window: the kernel is mid-reattach, do not interfere
         :
@@ -797,6 +919,7 @@ while true; do
                 log "screen on but video down (status=$ACT_ST src=$src) - restoring"
                 if restore_video; then
                     slow=0
+                    restore_fail=0
                 else
                     slow=1
                     slow_tick=0

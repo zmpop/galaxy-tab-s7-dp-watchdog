@@ -30,7 +30,7 @@ Galaxy Tab S7 + 一线通(DP Alt Mode)外接触摸屏的各类"黑屏/不断电"
 
 ## 安装
 
-Magisk app → 模块 → 从本地安装 → 选择 `tab-dp-watchdog-v1.11.0.zip` → 重启。
+Magisk app → 模块 → 从本地安装 → 选择 `tab-dp-watchdog-v1.11.1.zip` → 重启。
 （KernelSU / APatch 同样可从本地安装；TWRP 可直接刷入。）
 
 ## 本地配置界面(v1.2.0 起, v1.10.0 扩为四块)
@@ -305,6 +305,7 @@ VIDEO_SWITCH=1         # 1=息屏切断视频输出, 0=关闭该功能
 POLL_TICKS_ON=15       # 亮屏态: 每多少秒用 dumpsys 兜底校验一次
 POLL_TICKS_OFF=3       # 息屏态: 每多少秒兜底校验一次(越小唤醒恢复越快)
 VIDEO_MAX_FAIL=5       # 切断连续失败多少次后自动停用该功能(保持视频开启)
+RESTORE_MAX_FAIL=5     # v1.11.1: 亮屏+无外部供电时软恢复连续失败多少次后,本次开机停用切断
 CUT_REPIN=15           # v1.11.0: 切断期间每多少秒重压一次 hpd=0(内核约 5s 会抬回 hotplug)
 CUT_LEVER=1            # v1.11.0: 1=真切(写 hpd=0), 0=只观察不动手(现场对比用)
 
@@ -327,6 +328,8 @@ SINK_GATE=0            # 钉 sink 来断电:实测无效且更差,勿开
 # ---- 切断对外 5V(v1.9.1) ----
 OTG_CUT=1              # 1=拔 PD 后压制 otg/online, 0=不压制(屏幕会继续被反供)
 OTG_CUT_GUARD=1        # 1=仅对端支持 PD/本次开机 DP 亮过才压制, 防误伤 U 盘
+                       # v1.11.1: 另外只在「屏幕关着」时才会真的压——屏幕亮着时
+                       # 接收端就是用户唯一画面,断 5V 等于拔掉显示器电源
 CUT_POLL=0.2           # 压制周期(秒),5Hz
 CUT_STRIKES=3          # 连续几次无 VBUS 才开始压制
 CUT_RELEASE=20         # 连续几次有 VBUS 才释放

@@ -2,7 +2,7 @@
 
 **Magisk module — Samsung Galaxy Tab S7 USB-C DP Alt Mode 外接屏断链自动恢复看门狗**
 
-[![Release](https://img.shields.io/badge/release-v1.11.0-blue)](../../releases)
+[![Release](https://img.shields.io/badge/release-v1.11.1-blue)](../../releases)
 [![Platform](https://img.shields.io/badge/device-SM--T870%2FT970%20(SM8250)-green)](#兼容性)
 [![Root](https://img.shields.io/badge/requires-Magisk%20root-orange)](#安装)
 
@@ -24,6 +24,7 @@ Galaxy Tab S7（Snapdragon 865+ / SM8250）通过 USB-C 一线通（DP Alt Mode�
 | 6 | 拔掉屏幕 PD 后屏幕**仍有电**（平板以 ~1.9A 反供） | 同上，且对端支持 PD 或本次开机 DP 亮过 | v1.9.1 |
 | 7 | 恢复阶梯跑到一半被拔掉 PD，仍会强拉 HPD（panic 窗口） | 阶梯执行中 `usb/online` 变 0 | v1.9.2 |
 | 8 | 息屏后外接屏**继续显示**（视频没被切断） | 屏幕 off 而 `pclk>0`，`cut_video()` 只写标记不动链路 | v1.11.0 |
+| 9 | 外接屏**变黑且唤不回来**，只能重启（无内置屏的机器=整机变砖） | PD 拔掉后模块"等供电回来"的空分支 + `otgcut` 不看屏幕状态照样断 5V | v1.11.1 |
 
 平板单独使用（本次开机从未连接过屏幕）永不误触发；连接普通 PD 充电器、U 盘等 USB 配件不误触发。
 

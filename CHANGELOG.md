@@ -3,6 +3,55 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)（MAJOR.MINOR.PATCH）。
 每个版本的完整发布说明见 [GitHub Releases](../../releases)。
 
+## v1.11.1
+
+### 修复：外接屏变黑且唤不回来，只能重启
+
+**现象**（2026-12-02 00:15–00:53，真机）：外接显示器黑屏，平板仍在播视频声音、
+触摸正常，电源键能唤醒系统但画面回不来，最终靠重启恢复。日志：
+
+```
+00:15:57 [video] vbus: external VBUS gone (usb/online=0 ... ma=-704) - holding the link down ...
+00:15:58 [otgcut] external VBUS gone - cutting the tablet 5V boost (otg=0 ... ma=-1596)
+00:43:07 [video] cut drifted while the screen is off ... - re-cutting
+00:43:09 [video] video cut confirmed via hpd=0 (pclk=0)
+   ← 之后 10 分钟没有任何 restore 行：屏幕亮着，但模块什么都不做
+```
+
+**根因：两条「保护」把用户锁死在黑屏里。**
+
+1. `screenvid` 的主循环里，`屏幕亮 + 无外部 VBUS` 是一个**故意的空分支**
+   （v1.7.0 的"等 PD 回来再说"）：`last_want` 都不更新，所以永远不再重试
+   `restore`。在普通平板上这只是"外接屏暂时没画面"，可这台平板**没有内置屏**
+   ——外接屏就是唯一画面，空分支等于把设备变成砖。
+2. `otgcut` 只看 VBUS，不看屏幕状态：屏幕亮着也每 200ms 压制 `otg/online=0`，
+   把靠平板 5V 供电的接收端直接断粮。屏幕既没电、又没人去恢复链路。
+
+**改动**
+
+1. `otgcut.sh`：新增屏幕状态门。每 ~2 秒查一次 `dumpsys power mWakefulness`，
+   **只有 Asleep/Dozing 才允许切断**；读不到状态（早期启动）一律按"亮屏"处理，
+   绝不猜。屏幕一醒立即释放压制并记一行日志。
+2. `screenvid.sh`：`屏幕亮 + 无 VBUS` 改走新的 `soft_restore()`——先 `port_type=dual`
+   把 Source 能力还给端口（让接收端能重新上电），等内核自己重新断言 HPD；
+   不行再走虚拟拔插。**全程不写 `hpd=1`**，那是 17:36 panic 的那条路径。
+3. 失效保底：软恢复连续失败 5 次（`RESTORE_MAX_FAIL`）就写 `video.disabled`、
+   本次开机永久停用切断，把画面留给用户——宁可不省电，也不能留一块黑屏。
+4. VBUS 消失时的 `MARKER`/`vbus_cut` 只在**屏幕关着**时才置位；屏幕亮着只记日志，
+   不再"押注切断"。sink 闸门同理，只在息屏时pin。
+
+**真机验证**（同一台 SM-T970，`/data/adb/modules/tab_dp_watchdog` 直接覆盖后热重启守护）：
+
+```
+r1 OFF dp=disconnected en=disabled pclk=0KHz   r1 ON dp=connected en=enabled pclk=537260KHz
+r2 OFF dp=disconnected en=disabled pclk=0KHz   r2 ON dp=connected en=enabled pclk=537260KHz
+```
+
+切断 ≤4s、恢复 ≤5s，`usb=1` 全程不掉。测试：`vbus_guard_test` 64 条（新增 F 段
+12 条覆盖 `soft_restore` 的三条出口与限流、静态断言"软恢复不得写 hpd"）、
+`otgcut_test` 21 条（新增"亮屏不切断"与"唤醒立即释放"两例，并给测试桩补了
+`dumpsys` 假实现与 `wakeful` 状态文件），五套 64+21+39+25+15 全过。
+
 ## v1.11.0
 
 ### 修复：息屏不再切断视频输出（v1.7.0 引入的回归）

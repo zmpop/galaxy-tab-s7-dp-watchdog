@@ -95,6 +95,28 @@ hb=0
 cut_n=0
 skipped=0
 
+# v1.11.1: NEVER cut the 5V boost while the screen is on.
+#   The cut exists to depower a screen nobody is looking at. Measured on this
+#   tablet (which has NO internal panel - the external sink is the only display)
+#   on 2026-12-02 00:15-00:53: VBUS dropped, this daemon held otg/online=0 at
+#   5 Hz, the sink lost its supply, the DP link never came back and the device
+#   stayed black until it was rebooted. Depowering the sink is only safe while
+#   the screen is off; while it is on, the sink is the user's only screen.
+#   Unknown/unreadable power state counts as "on" - never guess in that state.
+scr_awake=1
+scr_ts=0
+screen_refresh() {
+    local w now
+    now=$(date +%s)
+    [ $(( now - scr_ts )) -lt 2 ] && return 0
+    scr_ts=$now
+    w=$(dumpsys power 2>/dev/null | sed -n 's/.*mWakefulness=\([A-Za-z]*\).*/\1/p' | head -n 1)
+    case "$w" in
+        Asleep|Dozing) scr_awake=0 ;;
+        *)             scr_awake=1 ;;
+    esac
+}
+
 while :; do
     tick=$((tick + 1))
 
@@ -105,13 +127,30 @@ while :; do
             [ -n "$BID" ] && printf '%s\n' "$BID" > "$EVER" 2>/dev/null
     fi
 
+    # screen state, refreshed every ~2s
+    if [ $((tick % 10)) -eq 0 ]; then
+        screen_refresh
+        if [ "$scr_awake" = "1" ] && [ "$armed" = "1" ]; then
+            armed=0
+            up=0
+            log "screen woke - 5V cut released after $cut_n cut(s) (the sink needs its supply back)"
+        fi
+    fi
+
     u=$(cat "$EXT_VBUS" 2>/dev/null)
     case "$u" in
         0)
             zeros=$((zeros + 1))
             up=0
             if [ "$armed" = "0" ] && [ "$zeros" -ge "$CUT_STRIKES" ]; then
-                if screen_partner; then
+                if [ "$scr_awake" = "1" ]; then
+                    # v1.11.1: the screen is on - the sink is in use, hands off
+                    armed=0
+                    if [ "$skipped" != "2" ]; then
+                        log "external VBUS gone but the screen is ON - not cutting (the sink is the user's only screen)"
+                        skipped=2
+                    fi
+                elif screen_partner; then
                     armed=1
                     cut_n=0
                     log "external VBUS gone - cutting the tablet 5V boost (otg=$(cat "$OTG" 2>/dev/null) role=$(cat /sys/class/typec/port0/power_role 2>/dev/null) ma=$(cat "$BAT_CUR" 2>/dev/null))"

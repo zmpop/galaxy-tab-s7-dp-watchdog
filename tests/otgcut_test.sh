@@ -32,6 +32,7 @@ setup() {
              "$T/sys/class/typec/port0-partner" \
              "$T/sys/class/typec/port0" \
              "$T/sys/class/drm/card0-DP-1" \
+             "$T/bin" \
              "$T/tpdp"
     echo 1      > "$T/sys/class/power_supply/usb/online"
     echo 1      > "$T/sys/class/power_supply/otg/online"
@@ -41,6 +42,11 @@ setup() {
     echo disconnected > "$T/sys/class/drm/card0-DP-1/status"
     echo "test-boot-id" > "$T/boot_id"
     [ -f "$T/tpdp/config" ] || : > "$T/tpdp/config"
+    # v1.11.1: the daemon asks PowerManager for the wakefulness before it is
+    # allowed to cut. The fake tree needs a dumpsys that answers from a file.
+    echo Asleep > "$T/wakeful"
+    printf '#!/bin/sh\necho "  mWakefulness=$(cat "%s/wakeful" 2>/dev/null || echo Awake)"\n' "$T" > "$T/bin/dumpsys"
+    chmod 0755 "$T/bin/dumpsys"
 }
 
 # path-rewrite a copy of the real daemon so it only ever sees the fake tree.
@@ -54,15 +60,16 @@ stage() {
         -e "s#^CUT_RELEASE=20#CUT_RELEASE=4#" \
         -e "s#^CUT_STRIKES=3#CUT_STRIKES=2#" \
         -e "s#hb\" -ge 25#hb\" -ge 3#" \
+        -e "s#tick % 10#tick % 2#" \
         "$SRC" > "$T/otgcut.sh"
     chmod 0755 "$T/otgcut.sh"
 }
 
 run_for() {   # run_for <seconds>
     if command -v timeout >/dev/null 2>&1; then
-        timeout "$1" sh "$T/otgcut.sh" >/dev/null 2>&1
+        PATH="$T/bin:$PATH" timeout "$1" sh "$T/otgcut.sh" >/dev/null 2>&1
     else
-        sh "$T/otgcut.sh" >/dev/null 2>&1 &
+        PATH="$T/bin:$PATH" sh "$T/otgcut.sh" >/dev/null 2>&1 &
         _p=$!
         sleep "$1"
         kill "$_p" 2>/dev/null
@@ -130,6 +137,31 @@ echo 0 > "$T/sys/class/power_supply/usb/online"
 stage
 run_for 2
 [ "$(otg)" = "0" ] && pass "re-arms after a release cycle" || fail "otg=$(otg) after re-pull"
+
+echo "== case 6: screen ON -> the 5V boost is never cut (v1.11.1) =="
+setup
+stage
+echo Awake > "$T/wakeful"
+echo 0 > "$T/sys/class/power_supply/usb/online"
+run_for 4
+[ "$(otg)" = "1" ] && pass "otg untouched while the screen is on" || fail "otg=$(otg) (expected 1)"
+grep -q 'screen is ON - not cutting' "$T/tpdp/log" 2>/dev/null && pass "logged the screen-on refusal" || fail "no refusal log line"
+
+echo "== case 7: screen wakes mid-cut -> the boost is handed back (v1.11.1) =="
+setup
+stage
+echo Asleep > "$T/wakeful"
+echo 0 > "$T/sys/class/power_supply/usb/online"
+# one continuous run: the daemon must notice the wake by itself
+PATH="$T/bin:$PATH" sh "$T/otgcut.sh" >/dev/null 2>&1 &
+_p=$!
+sleep 3
+grep -q 'otg boost cut' "$T/tpdp/log" 2>/dev/null && pass "cut while the screen was asleep" || fail "never cut while asleep"
+echo Awake > "$T/wakeful"
+sleep 6
+kill "$_p" 2>/dev/null
+wait "$_p" 2>/dev/null
+grep -q 'screen woke - 5V cut released' "$T/tpdp/log" 2>/dev/null && pass "released the moment the screen woke" || { fail "not released on wake"; sed 's/^/       | /' "$T/tpdp/log" 2>/dev/null; }
 
 echo
 if [ "$FAIL" = "0" ]; then
