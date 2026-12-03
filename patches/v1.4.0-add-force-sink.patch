@@ -26,7 +26,7 @@ index 35eb2d7..6076893 100644
 -description=监控 USB-C DP Alt Mode 显示链路：① 外接触摸屏在线而内核报 DP=0（如重启后黑屏、先插线后供电、端口卡死）时自动执行"虚拟拔插"（port_type sink→dual）强制重新协商，约 10 秒内恢复画面；② 息屏（按电源键/超时）后立即切断 DP 视频信号输出，亮屏后自动恢复，含多层异常自救（守护互检、事件丢失轮询兜底、重启后强制恢复），杜绝永久黑屏；③ 外接屏刷新率选择（60Hz / 120Hz / 自动，默认 60Hz）：通过限制 DP 像素时钟上限过滤高带宽模式，降低链路压力以消除信号临界导致的黑屏瞬断与息屏自亮，可在 Web 界面即时切换；④ 亮屏来源控制（默认开启）：只允许触摸屏点击或电源键点亮屏幕，充电状态跳变、网络/定时唤醒、系统 HDMI 唤醒锁等非用户事件引发的亮屏会在 1 秒内自动按灭；⑤ 息屏超时强制执行（默认开启）：接外接屏时三星 DisplayDeviceRepository.mHDMIWakeLock（SCREEN_DIM_WAKE_LOCK）长期持有会屏蔽系统自动息屏，模块在超过系统设定的超时时间后兜底强制休眠。点击「执行」按钮可打开 Web 配置界面（唤醒控制开关：仅触摸/电源键亮屏 + 允许触摸唤醒子开关 + 强制息屏超时；刷新率档位选择；USB 设备选择，保存后热加载；5 分钟自动关闭）。可选配置 /data/adb/tpdp/config（WAKE_GATE / WAKE_GATE_TOUCH / TIMEOUT_ENFORCE / HZ_MODE），日志 /data/adb/tpdp/log。
 +description=监控 USB-C DP Alt Mode 显示链路：① 外接触摸屏在线而内核报 DP=0（如重启后黑屏、先插线后供电、端口卡死）时自动执行"虚拟拔插"（port_type sink→dual）强制重新协商，约 10 秒内恢复画面；② 息屏（按电源键/超时）后立即切断 DP 视频信号输出，亮屏后自动恢复，含多层异常自救（守护互检、事件丢失轮询兜底、重启后强制恢复），杜绝永久黑屏；③ 外接屏刷新率选择（60Hz / 120Hz / 自动，默认 60Hz）：通过限制 DP 像素时钟上限过滤高带宽模式，降低链路压力以消除信号临界导致的黑屏瞬断与息屏自亮，可在 Web 界面即时切换；④ 亮屏来源控制（默认开启）：只允许触摸屏点击或电源键点亮屏幕，充电状态跳变、网络/定时唤醒、系统 HDMI 唤醒锁等非用户事件引发的亮屏会在 1 秒内自动按灭；⑤ 息屏超时强制执行（默认开启）：接外接屏时三星 DisplayDeviceRepository.mHDMIWakeLock（SCREEN_DIM_WAKE_LOCK）长期持有会屏蔽系统自动息屏，模块在超过系统设定的超时时间后兜底强制休眠。点击「执行」按钮可打开 Web 配置界面（唤醒控制开关：仅触摸/电源键亮屏 + 允许触摸唤醒子开关 + 强制息屏超时；刷新率档位选择；USB 设备选择，保存后热加载；5 分钟自动关闭）。可选配置 /data/adb/tpdp/config（WAKE_GATE / WAKE_GATE_TOUCH / TIMEOUT_ENFORCE / HZ_MODE），日志 /data/adb/tpdp/log。⑥ 供电方向开关（v1.4.0+fs）：Web 界面新增「供电方向」卡片，打开后平板始终作为受电方，守护持续把 otg/online 压 0（内核约 1 秒会重新打开 5V 升压，故每拍复压，无超时、不自动恢复），不再用电池向外接屏反向供电；关闭即停止压制、端口交回内核（不写 otg=1，避免双源竞争导致内核重启）。为此给 restore_video 增加 VBUS 前置校验（RESTORE_REQUIRE_VBUS=1），无外部供电时不再写 hpd=1，规避无供电重复上流的 panic 路径。
 diff --git a/screenvid.sh b/screenvid.sh
-index e59bb23..d6ec587 100644
+index e59bb23..e423a98 100644
 --- a/screenvid.sh
 +++ b/screenvid.sh
 @@ -38,10 +38,26 @@ DP_EN=/sys/class/drm/card0-DP-1/enabled
@@ -83,7 +83,7 @@ index e59bb23..d6ec587 100644
  # Is a partner (the screen) physically attached? NOTE: extcon DP is NOT usable
  # here: cutting the link via HPD makes extcon report DP=0 too, so it cannot
  # distinguish "we cut it" from "nothing is plugged in". The Type-C partner
-@@ -135,6 +164,12 @@ restore_video() {
+@@ -135,15 +164,29 @@ restore_video() {
          log "restore skipped: no partner/cable attached"
          return 2
      fi
@@ -95,8 +95,37 @@ index e59bb23..d6ec587 100644
 +    fi
      local i=0 ok=0
      if ensure_hpd; then
-         while [ $i -lt 3 ]; do
-@@ -243,8 +278,45 @@ tick=0
+-        while [ $i -lt 3 ]; do
++        # Force a real 0->1 edge. If hpd is already high, writing 1 is a no-op:
++        # the kernel sees no edge, never re-trains the link, and the connector
++        # stays "disconnected" until the port is replugged. Measured on this
++        # unit (17:56:01 startup): the plain hpd=1 path burned 6s and then fell
++        # through to a port_type replug. A 0->1 edge recovers in ~2s.
++        # After a normal screen-off the node is already 0 (cut_video wrote it),
++        # so the extra second is only paid when hpd was left high.
++        [ "$(cat "$HPD_NODE" 2>/dev/null)" = "0" ] || { echo 0 > "$HPD_NODE" 2>/dev/null; sleep 1; }
++        while [ $i -lt 4 ]; do
+             echo 1 > "$HPD_NODE" 2>/dev/null
+-            sleep 2
++            sleep 1
+             refresh_actual
+             if video_actual_on; then
+                 ok=1
+-                log "video restored (HPD=1) ok, latency ~$((2 * (i + 1)))s"
++                log "video restored (HPD edge 0->1) ok, latency ~$((i + 2))s"
+                 break
+             fi
+             i=$((i + 1))
+@@ -156,7 +199,7 @@ restore_video() {
+         # fallback: full virtual replug (kills USB touch briefly, ~6-15s)
+         log "restore: HPD path failed (status=$ACT_ST), fallback to port_type replug"
+         echo sink > "$TYPEC_PORT/port_type" 2>/dev/null
+-        sleep 2
++        sleep 1
+         echo dual > "$TYPEC_PORT/port_type" 2>/dev/null
+         i=0
+         while [ $i -lt 15 ]; do
+@@ -243,8 +286,45 @@ tick=0
  hb_tick=0
  feed_fail=0
  feed_retry=0
@@ -142,29 +171,32 @@ index e59bb23..d6ec587 100644
      # ---- supervise the main daemon (mutual watchdog) ----
      hb_tick=$((hb_tick + 1))
      if [ "$hb_tick" -ge "$HB_TICKS" ]; then
-@@ -350,6 +422,13 @@ while true; do
-                 rm -f "$MARKER"
+@@ -351,13 +431,19 @@ while true; do
                  echo on > "$STATE_FILE"
                  slow=0
-+            elif [ "$FORCE_SINK" = "1" ]; then
-+                # The switch owns the port: a sink that has no supply of its own
-+                # can only be dark, and hpd=1 without external VBUS is the panic
-+                # path. Stay idle; the link comes back on its own once the
-+                # screen's own supply returns (kernel re-runs attach).
-+                rm -f "$MARKER"
-+                slow=0
              else
++                # FORCE_SINK deliberately does NOT gate this path.
++                # restore_video() already refuses to write hpd=1 without
++                # external VBUS (RESTORE_REQUIRE_VBUS), which is the panic path,
++                # so the switch is safe here. Gating it only pushed every wake
++                # through service.sh's port_type replug: measured 2026-12-03
++                # 17:57:01 wake -> 17:57:09 DP=1, 8s of black screen.
                  log "screen on but video down (status=$ACT_ST src=$src) - restoring"
-                 if restore_video; then
-@@ -374,7 +453,7 @@ while true; do
-     fi
- 
-     # ---- slow retry loop for a stuck restore ----
--    if [ "$slow" = "1" ] && [ "$want" = "on" ]; then
-+    if [ "$slow" = "1" ] && [ "$want" = "on" ] && [ "$FORCE_SINK" != "1" ]; then
-         slow_tick=$((slow_tick + 1))
-         if [ "$slow_tick" -ge "$RESTORE_RETRY_TICKS" ]; then
-             slow_tick=0
+-                if restore_video; then
+-                    slow=0
+-                else
+-                    slow=1
+-                    slow_tick=0
+-                fi
++                restore_video
++                case "$?" in
++                    0) slow=0 ;;
++                    2) slow=0 ;;                 # nothing to do: no partner / no VBUS
++                    *) slow=1; slow_tick=0 ;;
++                esac
+             fi
+         fi
+         last_want=$want
 diff --git a/web/cgi-bin/sink b/web/cgi-bin/sink
 new file mode 100644
 index 0000000..7a8a0d3

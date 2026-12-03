@@ -20,8 +20,28 @@
 | 3 | 配置解析后 | 值白名单校验，非法值回落默认，不信任 CGI 写入的内容 |
 | 4 | `cable_present()` 之后 | 新增 `ext_vbus_ok()`（以 `usb/online` 为准） |
 | 5 | `restore_video()` | 前置 VBUS 校验，无外部供电直接返回 2 |
-| 6 | 主循环 | 每 3 拍 `sed` 重读 `FORCE_SINK`；每拍把 `otg/online` 压 0；开关打开时跳过 restore 与慢重试 |
+| 6 | 主循环 | 每 3 拍 `sed` 重读 `FORCE_SINK`；每拍把 `otg/online` 压 0；开关打开**不**跳过 restore（见下节，`restore_video()` 自己就会拒绝无 VBUS 的写入） |
 | 7 | `web/` + `customize.sh` | 新增 `cgi-bin/sink`、`status` 补 3 个字段、`index.html` 加卡片；`set_perm` 白名单补 `sink` |
+
+### 唤醒恢复提速（2026-12-03 热修）
+
+真机实测：息屏再唤醒要 8 秒才出画面（`17:57:01 wake` → `17:57:09 DP=1`）。两个原因叠在一起：
+
+1. **`FORCE_SINK=1` 把快速恢复路径整段屏蔽了。** 打开开关后主循环走的是 "switch owns the port …
+   stay idle"，屏幕亮起时根本不去调 `restore_video()`，于是只能等 `service.sh` 的 DP 看门狗判
+   fault A，再做一次 `port_type sink -> dual` 虚拟拔插 —— 那条路要 6 秒。
+   这个屏蔽是多余的：`restore_video()` 已经有 `RESTORE_REQUIRE_VBUS` 前置校验，屏没供电时它自
+   己就会返回 2、不写 `hpd`。已删除该分支。
+2. **`restore_video()` 写 `hpd=1` 没有边沿。** hpd 本来就是 1 时，再写 1 是空操作，内核看不到
+   边沿就不会重新训练链路，connector 一直 `disconnected`（开机那次就是这样烧掉 6 秒后掉进
+   `port_type` 兜底）。现在写 1 之前先确保节点为 0（息屏时 `cut_video()` 已经写过 0，这个 1 秒
+   只在 hpd 残留为高时才付），建立真实的 `0 -> 1` 边沿。
+
+顺带把 HPD 轮询从 `sleep 2 × 3` 改成 `sleep 1 × 4`，`port_type` 兜底的 `sleep 2` 改 `sleep 1`。
+
+实测（SM-T970，同一台，连测 3 轮）：**唤醒到 DP connected 稳定 1.88 s**，日志
+`video restored (HPD edge 0->1) ok`，DP 看门狗甚至来不及介入（`state: link healthy again
+before action`）。修改前同场景为 8 s。
 
 ### 为什么 `RESTORE_REQUIRE_VBUS` 不是"可选加固"
 

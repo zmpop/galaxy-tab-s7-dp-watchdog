@@ -141,29 +141,53 @@ fs_tick=0
 - **写前先读**。每次写 `otg/online` 都会让 `max77705` 驱动同步重配置，1.4.0 的节拍是死的 `sleep 1`，写多了会把 1 秒拖成 3–7 秒，连带把唤醒闸门和 DP 轮询都拖慢。
 - **用 `sed` 单行取值，不要 `. "$CFG"`**。整个 source 会把 `WAKE_GATE`、`HZ_MODE` 之类一起热重置，1.4.0 的语义是「配置只在上电时读一次」，热加载单个键不会破坏这个语义。
 
-### 2.7 关掉两条会打架的恢复路径
+### 2.7 不要屏蔽恢复路径（2026-12-03 修正，原设计有误）
 
-**(a) 亮屏但链路黑（原 353–354 行）**：在 `else` 之前插入一个分支。
+最初的做法是「开关打开时跳过 restore 与慢重试」，理由写的是「端口没电，怎么恢复都没用」。真机
+实测证明这个判断错了两处：
+
+**(a) 开关打开 ≠ 端口没电。** `FORCE_SINK=1` 只压 `otg/online`；屏自己在供电时 `usb/online=1`，
+链路完全可恢复。屏蔽 `restore_video()` 之后，每次唤醒都退化成 `service.sh` 的 `port_type` 虚拟
+拔插，实测要 8 秒才出画面（`17:57:01 wake` → `17:57:09 DP=1`）。这个分支已删除，改为直接调用
+`restore_video()` —— 它内部的 `RESTORE_REQUIRE_VBUS` 校验本来就覆盖了「屏没电」（返回 2，不写
+`hpd`）。
+
+**(b) 慢重试同理。** 条件里的 `[ "$FORCE_SINK" != "1" ]` 已去掉；`restore_video()` 返回 2 时置
+`slow=0`，不会累积失败，真正失败（返回 1）才进慢重试。
 
 ```sh
-            elif [ "$FORCE_SINK" = "1" ]; then
-                # The switch owns the port: a sink that has no supply of its own
-                # can only be dark, and hpd=1 without external VBUS is the panic
-                # path. Stay idle; the link comes back on its own once the
-                # screen's own supply returns (kernel re-runs attach).
-                rm -f "$MARKER"
-                slow=0
-            else
                 log "screen on but video down (status=$ACT_ST src=$src) - restoring"
+                restore_video
+                case "$?" in
+                    0) slow=0 ;;
+                    2) slow=0 ;;                 # nothing to do: no partner / no VBUS
+                    *) slow=1; slow_tick=0 ;;
+                esac
 ```
 
-**(b) 慢重试循环（原 377 行）**：
+### 2.8 `restore_video()` 必须有真实的 0→1 边沿
+
+原文只写 `echo 1 > hpd`。hpd 本来就是 1 时这是空操作：内核看不到边沿，不会重训链路，connector
+一直 `disconnected`。开机那次就是这么烧掉 6 秒的（`17:56:01 startup` → `17:56:07 restore: HPD
+path failed` → 掉进 `port_type` 兜底）。
 
 ```sh
-    if [ "$slow" = "1" ] && [ "$want" = "on" ] && [ "$FORCE_SINK" != "1" ]; then
+        [ "$(cat "$HPD_NODE" 2>/dev/null)" = "0" ] || { echo 0 > "$HPD_NODE" 2>/dev/null; sleep 1; }
+        while [ $i -lt 4 ]; do
+            echo 1 > "$HPD_NODE" 2>/dev/null
+            sleep 1
+            refresh_actual
+            if video_actual_on; then
+                ok=1
+                log "video restored (HPD edge 0->1) ok, latency ~$((i + 2))s"
+                break
+            fi
+            i=$((i + 1))
+        done
 ```
 
-打开开关时端口没有电，`restore_video()` 无论走 HPD 还是 `port_type` 虚拟拔插都不可能把屏点亮；而 1.4.0 的失败计数会把 `cut_fail`/重试堆到阈值，写 `video.disabled` 后**整个守护 `exit 0`**，开关随之失效，只能重启。
+息屏时 `cut_video()` 已经把节点写成 0，所以正常唤醒不付这 1 秒。同机连测 3 轮：唤醒到
+`DP=connected` 稳定 **1.88 s**。
 
 ---
 

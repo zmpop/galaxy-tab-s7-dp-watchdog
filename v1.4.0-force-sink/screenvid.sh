@@ -172,13 +172,21 @@ restore_video() {
     fi
     local i=0 ok=0
     if ensure_hpd; then
-        while [ $i -lt 3 ]; do
+        # Force a real 0->1 edge. If hpd is already high, writing 1 is a no-op:
+        # the kernel sees no edge, never re-trains the link, and the connector
+        # stays "disconnected" until the port is replugged. Measured on this
+        # unit (17:56:01 startup): the plain hpd=1 path burned 6s and then fell
+        # through to a port_type replug. A 0->1 edge recovers in ~2s.
+        # After a normal screen-off the node is already 0 (cut_video wrote it),
+        # so the extra second is only paid when hpd was left high.
+        [ "$(cat "$HPD_NODE" 2>/dev/null)" = "0" ] || { echo 0 > "$HPD_NODE" 2>/dev/null; sleep 1; }
+        while [ $i -lt 4 ]; do
             echo 1 > "$HPD_NODE" 2>/dev/null
-            sleep 2
+            sleep 1
             refresh_actual
             if video_actual_on; then
                 ok=1
-                log "video restored (HPD=1) ok, latency ~$((2 * (i + 1)))s"
+                log "video restored (HPD edge 0->1) ok, latency ~$((i + 2))s"
                 break
             fi
             i=$((i + 1))
@@ -191,7 +199,7 @@ restore_video() {
         # fallback: full virtual replug (kills USB touch briefly, ~6-15s)
         log "restore: HPD path failed (status=$ACT_ST), fallback to port_type replug"
         echo sink > "$TYPEC_PORT/port_type" 2>/dev/null
-        sleep 2
+        sleep 1
         echo dual > "$TYPEC_PORT/port_type" 2>/dev/null
         i=0
         while [ $i -lt 15 ]; do
@@ -422,21 +430,20 @@ while true; do
                 rm -f "$MARKER"
                 echo on > "$STATE_FILE"
                 slow=0
-            elif [ "$FORCE_SINK" = "1" ]; then
-                # The switch owns the port: a sink that has no supply of its own
-                # can only be dark, and hpd=1 without external VBUS is the panic
-                # path. Stay idle; the link comes back on its own once the
-                # screen's own supply returns (kernel re-runs attach).
-                rm -f "$MARKER"
-                slow=0
             else
+                # FORCE_SINK deliberately does NOT gate this path.
+                # restore_video() already refuses to write hpd=1 without
+                # external VBUS (RESTORE_REQUIRE_VBUS), which is the panic path,
+                # so the switch is safe here. Gating it only pushed every wake
+                # through service.sh's port_type replug: measured 2026-12-03
+                # 17:57:01 wake -> 17:57:09 DP=1, 8s of black screen.
                 log "screen on but video down (status=$ACT_ST src=$src) - restoring"
-                if restore_video; then
-                    slow=0
-                else
-                    slow=1
-                    slow_tick=0
-                fi
+                restore_video
+                case "$?" in
+                    0) slow=0 ;;
+                    2) slow=0 ;;                 # nothing to do: no partner / no VBUS
+                    *) slow=1; slow_tick=0 ;;
+                esac
             fi
         fi
         last_want=$want
@@ -453,7 +460,7 @@ while true; do
     fi
 
     # ---- slow retry loop for a stuck restore ----
-    if [ "$slow" = "1" ] && [ "$want" = "on" ] && [ "$FORCE_SINK" != "1" ]; then
+    if [ "$slow" = "1" ] && [ "$want" = "on" ]; then
         slow_tick=$((slow_tick + 1))
         if [ "$slow_tick" -ge "$RESTORE_RETRY_TICKS" ]; then
             slow_tick=0
