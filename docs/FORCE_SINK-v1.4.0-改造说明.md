@@ -1,5 +1,10 @@
 # 在 v1.4.0 上单独添加「供电方向（FORCE_SINK）」开关
 
+> **适用版本**：第 1~2.6 节是 fs1/fs2/fs3 共有的实现；第 2.7、2.8 两节描述的是 **v1.4.0+fs3** 的
+> 最终形态，fs1 原始版本在唤醒路径上与此不同（fs1 会跳过 `restore_video()`、且 `hpd` 无边沿，
+> 唤醒约 8 秒）。逐版差异见 [VERSIONS.md](../VERSIONS.md)。fs1 的原始源码可用
+> `git checkout v1.4.0-fs1 -- v1.4.0-force-sink` 取回。
+
 基线：`zmpop/galaxy-tab-s7-dp-watchdog` tag `v1.4.0`（commit `1bec1aa`，"wake gate + screen-off timeout enforcer"）  
 产物目录：`D:\WorkBuddy_temp\2026-12-03-11-56-42\tpdp\v140\`  
 改动规模：`screenvid.sh` 393 → 472 行；新增 1 个 CGI；另改 3 个文件各几行。**没有引入 1.8/1.9/1.11 的任何逻辑**。

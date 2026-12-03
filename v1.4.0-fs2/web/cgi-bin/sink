@@ -1,0 +1,76 @@
+#!/system/bin/sh
+# CGI: "always a sink" switch (v1.4.0+fs).
+#
+# POST body: force_sink=0|1
+#   1 = the tablet must never act as a power Source: screenvid.sh pins
+#       otg/online=0 on every tick and holds it there with no timeout, so the
+#       port can never feed the external screen (or a USB device) from the
+#       battery. Nothing else changes - DP switching, the wake gate and the
+#       refresh cap keep working; a sink that has no supply of its own simply
+#       stays dark, which is the point.
+#   0 = default: screenvid stops pinning and the port returns to the kernel's
+#       own role control (the kernel re-arms the 5V boost by itself).
+#
+# This CGI only persists the value. screenvid.sh re-reads it from the config
+# every 3 seconds, so the switch applies without restarting the daemon
+# (a restart would tear the DP link down and black the screen).
+echo "Content-Type: application/json"
+echo ""
+
+LOGDIR=/data/adb/tpdp
+CFG=$LOGDIR/config
+mkdir -p "$LOGDIR"
+FORCE_SINK=0
+[ -f "$CFG" ] && . "$CFG" 2>/dev/null
+case "$FORCE_SINK" in 0|1) ;; *) FORCE_SINK=0 ;; esac
+
+body=""
+if [ "$REQUEST_METHOD" = "POST" ] && [ -n "$CONTENT_LENGTH" ]; then
+    body=$(dd bs=1 count="$CONTENT_LENGTH" 2>/dev/null)
+fi
+
+v=$(printf '%s' "$body" | sed -n 's/.*force_sink=\([^&]*\).*/\1/p' | head -n 1)
+if [ -z "$v" ]; then
+    printf '{"ok":false,"msg":"缺少 force_sink 参数"}'
+    exit 0
+fi
+case "$v" in
+    0|1) FORCE_SINK=$v ;;
+    *)   printf '{"ok":false,"msg":"force_sink 参数无效（需要 0 或 1）"}'; exit 0 ;;
+esac
+
+# atomic rewrite: drop our key, re-append, rename over the original, then touch
+touch "$CFG" 2>/dev/null
+tmp="$CFG.tmp"
+if [ -f "$CFG" ]; then
+    grep -v -E '^FORCE_SINK=' "$CFG" > "$tmp" 2>/dev/null
+else
+    : > "$tmp"
+fi
+printf 'FORCE_SINK=%s\n' "$FORCE_SINK" >> "$tmp"
+chmod 0600 "$tmp" 2>/dev/null
+mv -f "$tmp" "$CFG" 2>/dev/null || {
+    printf '{"ok":false,"msg":"配置文件写入失败"}'
+    exit 0
+}
+touch "$CFG" 2>/dev/null
+# fsync: a power loss right after the switch must not roll the flag back
+# (measured 2026-12-03: the rename was still in the page cache and the key
+#  vanished across a reboot).
+sync 2>/dev/null
+
+otg=$(cat /sys/class/power_supply/otg/online 2>/dev/null)
+usb=$(cat /sys/class/power_supply/usb/online 2>/dev/null)
+case "$otg" in ''|*[!0-9]*) otg=-1 ;; esac
+case "$usb" in ''|*[!0-9]*) usb=-1 ;; esac
+
+echo "$(date '+%Y-%m-%d %H:%M:%S') web: force_sink -> $FORCE_SINK (otg=$otg usb=$usb)" >> "$LOGDIR/log"
+
+if [ "$FORCE_SINK" = "1" ]; then
+    msg="已开启：平板始终保持受电方，不再向端口输出 5V（3 秒内生效）"
+else
+    msg="已关闭：端口供电方向交回内核（3 秒内生效）"
+fi
+
+printf '{"ok":true,"force_sink":%s,"otg":%s,"usb":%s,"msg":"%s"}' \
+    "$FORCE_SINK" "$otg" "$usb" "$msg"

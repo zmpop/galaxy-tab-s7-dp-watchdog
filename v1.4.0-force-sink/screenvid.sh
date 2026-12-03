@@ -164,60 +164,44 @@ restore_video() {
         log "restore skipped: no partner/cable attached"
         return 2
     fi
-    local i=0 ok=0 use_hpd=1
     if [ "$RESTORE_REQUIRE_VBUS" = "1" ] && ! ext_vbus_ok; then
-        # No VBUS on the port: writing hpd=1 here is the RAMDUMP panic path, so
-        # the HPD route stays off. But the sink may well be self-powered (its
-        # own DC input) and only needs a port re-attach, so go straight to the
-        # port_type fallback instead of returning and letting service.sh burn
-        # two strikes (~5s) before doing the very same thing. Measured
-        # 2026-12-03 18:21:45 wake -> 18:21:56 DP=1: 5s of that was pure
-        # strike-counting idle time.
-        use_hpd=0
-        log "restore: no external VBUS - skipping hpd, going straight to port_type replug"
+        rm -f "$MARKER"
+        echo on > "$STATE_FILE"
+        log "restore skipped: no external VBUS (usb/online=$(cat "$EXT_VBUS" 2>/dev/null)) - hpd=1 on an unsupplied port is the panic path"
+        return 2
     fi
-    if [ "$use_hpd" = "1" ] && ensure_hpd; then
-        # Force a real 0->1 edge. If hpd is already high, writing 1 is a no-op:
-        # the kernel sees no edge, never re-trains the link, and the connector
-        # stays "disconnected" until the port is replugged. Measured on this
-        # unit (17:56:01 startup): the plain hpd=1 path burned 6s and then fell
-        # through to a port_type replug. A 0->1 edge recovers in ~2s.
-        # After a normal screen-off the node is already 0 (cut_video wrote it),
-        # so the extra second is only paid when hpd was left high.
-        [ "$(cat "$HPD_NODE" 2>/dev/null)" = "0" ] || { echo 0 > "$HPD_NODE" 2>/dev/null; sleep 1; }
-        while [ $i -lt 4 ]; do
+    local i=0 ok=0
+    if ensure_hpd; then
+        while [ $i -lt 3 ]; do
             echo 1 > "$HPD_NODE" 2>/dev/null
-            sleep 1
+            sleep 2
             refresh_actual
             if video_actual_on; then
                 ok=1
-                log "video restored (HPD edge 0->1) ok, latency ~$((i + 2))s"
+                log "video restored (HPD=1) ok, latency ~$((2 * (i + 1)))s"
                 break
             fi
             i=$((i + 1))
         done
-    elif [ "$use_hpd" = "1" ]; then
+    else
         log "restore: HPD node unavailable, going straight to port_type fallback"
     fi
 
     if [ "$ok" = "0" ]; then
         # fallback: full virtual replug (kills USB touch briefly, ~6-15s)
-        [ "$use_hpd" = "1" ] && log "restore: HPD path failed (status=$ACT_ST), fallback to port_type replug"
-        # sink takes effect immediately (measured 0.0s disconnect), so there is
-        # nothing to wait for before writing dual back. The 4.5s that follows is
-        # the display's own DP re-training - open-loop measured on this unit, it
-        # is not something the tablet side can shorten.
+        log "restore: HPD path failed (status=$ACT_ST), fallback to port_type replug"
         echo sink > "$TYPEC_PORT/port_type" 2>/dev/null
+        sleep 2
         echo dual > "$TYPEC_PORT/port_type" 2>/dev/null
         i=0
-        while [ $i -lt 40 ]; do
+        while [ $i -lt 15 ]; do
             refresh_actual
             if video_actual_on; then
                 ok=1
-                log "video restored via port_type replug (after $((i / 3))s)"
+                log "video restored via port_type replug"
                 break
             fi
-            sleep 0.3
+            sleep 1
             i=$((i + 1))
         done
     fi
@@ -438,20 +422,21 @@ while true; do
                 rm -f "$MARKER"
                 echo on > "$STATE_FILE"
                 slow=0
+            elif [ "$FORCE_SINK" = "1" ]; then
+                # The switch owns the port: a sink that has no supply of its own
+                # can only be dark, and hpd=1 without external VBUS is the panic
+                # path. Stay idle; the link comes back on its own once the
+                # screen's own supply returns (kernel re-runs attach).
+                rm -f "$MARKER"
+                slow=0
             else
-                # FORCE_SINK deliberately does NOT gate this path.
-                # restore_video() already refuses to write hpd=1 without
-                # external VBUS (RESTORE_REQUIRE_VBUS), which is the panic path,
-                # so the switch is safe here. Gating it only pushed every wake
-                # through service.sh's port_type replug: measured 2026-12-03
-                # 17:57:01 wake -> 17:57:09 DP=1, 8s of black screen.
                 log "screen on but video down (status=$ACT_ST src=$src) - restoring"
-                restore_video
-                case "$?" in
-                    0) slow=0 ;;
-                    2) slow=0 ;;                 # nothing to do: no partner / no VBUS
-                    *) slow=1; slow_tick=0 ;;
-                esac
+                if restore_video; then
+                    slow=0
+                else
+                    slow=1
+                    slow_tick=0
+                fi
             fi
         fi
         last_want=$want
@@ -468,7 +453,7 @@ while true; do
     fi
 
     # ---- slow retry loop for a stuck restore ----
-    if [ "$slow" = "1" ] && [ "$want" = "on" ]; then
+    if [ "$slow" = "1" ] && [ "$want" = "on" ] && [ "$FORCE_SINK" != "1" ]; then
         slow_tick=$((slow_tick + 1))
         if [ "$slow_tick" -ge "$RESTORE_RETRY_TICKS" ]; then
             slow_tick=0

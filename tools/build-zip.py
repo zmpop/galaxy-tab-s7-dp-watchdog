@@ -34,6 +34,24 @@ def mode_for(rel):
     return 0o644
 
 
+def payload(full):
+    """Read a file, forcing text payloads to LF.
+
+    Windows checkouts land here with core.autocrlf=true and the worktree is
+    CRLF. Writing those bytes straight into the zip produces scripts whose
+    every line ends in \\r -- busybox ash reports "not found" for each command
+    and the module silently does nothing on device. Binary assets (png, so,
+    arm) must be passed through untouched, so sniff for NUL bytes.
+    """
+    with open(full, "rb") as fh:
+        data = fh.read()
+    if b"\0" in data:
+        return data
+    if b"\r\n" in data:
+        print("  normalize CRLF->LF:", os.path.basename(full))
+    return data.replace(b"\r\n", b"\n")
+
+
 def read_prop(path, key):
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -83,9 +101,19 @@ def main(argv):
             m = mode_for(rel)
             zi.external_attr = (stat.S_IFREG | m) << 16
             zi.compress_type = zipfile.ZIP_DEFLATED
-            with open(full, "rb") as fh:
-                z.writestr(zi, fh.read())
-            print("%04o %7d  %s" % (m, os.path.getsize(full), rel))
+            body = payload(full)
+            z.writestr(zi, body)
+            printed = os.path.getsize(full)
+            if len(body) != printed:
+                print("%04o %7d  %s  (LF, was %d)" % (m, len(body), rel, printed))
+            else:
+                print("%04o %7d  %s" % (m, printed, rel))
+
+    with zipfile.ZipFile(out) as z:
+        dirty = [n for n in z.namelist() if b"\r" in z.read(n) and b"\0" not in z.read(n)]
+    if dirty:
+        print("\nERROR: CR bytes survived in: %s" % ", ".join(dirty))
+        return 1
 
     print("\nbuilt: %s (%d bytes, %d files)" % (out, os.path.getsize(out), len(entries)))
     return 0

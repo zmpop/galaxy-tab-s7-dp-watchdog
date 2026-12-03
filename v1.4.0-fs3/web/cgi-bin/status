@@ -1,0 +1,104 @@
+#!/system/bin/sh
+# CGI: current watchdog status as JSON.
+echo "Content-Type: application/json"
+echo ""
+
+LOGDIR=/data/adb/tpdp
+CFG=$LOGDIR/config
+TP_VID=04f3; TP_PID=8512; WEB_TIMEOUT=300; HZ_MODE=60
+PCLK_CAP_KHZ=300000; PCLK_120_KHZ=560000
+WAKE_GATE=1; WAKE_GATE_TOUCH=1; TIMEOUT_ENFORCE=1; FORCE_SINK=0
+[ -f "$CFG" ] && . "$CFG" 2>/dev/null
+for v in WAKE_GATE WAKE_GATE_TOUCH TIMEOUT_ENFORCE FORCE_SINK; do
+    eval "val=\$$v"
+    case "$val" in 0|1) ;; *) eval "$v=1" ;; esac
+done
+# validate HZ_MODE; map legacy LOCK60 (v1.3.2) when no HZ_MODE key exists
+case "$HZ_MODE" in
+    60|120|auto) ;;
+    *) HZ_MODE=60 ;;
+esac
+if [ -f "$CFG" ] && ! grep -q '^HZ_MODE=' "$CFG"; then
+    [ "${LOCK60:-1}" = "0" ] && HZ_MODE=auto
+fi
+
+# refresh rate state (v1.3.3)
+hz=unknown
+hz_line=$(sed -n 's/^[[:space:]]*resolution=//p' /sys/kernel/debug/drm_dp/dp_debug 2>/dev/null | head -n 1)
+[ -n "$hz_line" ] && hz=$hz_line
+hz_applied=0
+cur_cap=$(sed -n 's/^max_pclk_khz = \([0-9]\{1,\}\),.*/\1/p' /sys/kernel/debug/drm_dp/max_pclk_khz 2>/dev/null)
+want_cap=""
+case "$HZ_MODE" in
+    60)  want_cap=$PCLK_CAP_KHZ ;;
+    120) want_cap=$PCLK_120_KHZ ;;
+    auto)
+        want_cap=$(cat "$LOGDIR/pclk_org" 2>/dev/null)
+        [ -n "$want_cap" ] || want_cap=675000
+        ;;
+esac
+[ -n "$cur_cap" ] && [ "$cur_cap" = "$want_cap" ] && hz_applied=1
+
+dp=0
+grep -q 'DP=1' /sys/class/extcon/extcon0/state 2>/dev/null && dp=1
+
+tp=0
+for d in /sys/bus/usb/devices/*; do
+    case "${d##*/}" in *:*) continue ;; esac
+    [ -f "$d/idVendor" ] || continue
+    if [ "$(cat "$d/idVendor" 2>/dev/null)" = "$TP_VID" ] && \
+       [ "$(cat "$d/idProduct" 2>/dev/null)" = "$TP_PID" ]; then
+        tp=1; break
+    fi
+done
+
+daemon=0
+pgrep -f 'modules/tab_dp_watchdog/service.sh' >/dev/null 2>&1 && daemon=1
+
+# screen gated video output (v1.3.0)
+vid=0
+pgrep -f 'modules/tab_dp_watchdog/screenvid.sh' >/dev/null 2>&1 && vid=1
+vstate=$(cat "$LOGDIR/video.state" 2>/dev/null)
+[ -n "$vstate" ] || vstate=on
+vswitch=1
+[ -f "$LOGDIR/video.disabled" ] && vswitch=0
+[ "$VIDEO_SWITCH" = "0" ] && vswitch=0
+scr=unknown
+# NOTE: the full dumpsys output is far too large to be captured into a shell
+# variable (ARG_MAX), so filter it down first.
+pw=$(dumpsys power 2>/dev/null | grep -E 'mWakefulness=|mScreenOffTimeoutSetting=')
+w=$(echo "$pw" | sed -n 's/.*mWakefulness=\([A-Za-z]*\).*/\1/p' | head -n 1)
+case "$w" in
+    Awake)         scr=on ;;
+    Asleep|Dozing) scr=off ;;
+esac
+to_ms=$(echo "$pw" | sed -n 's/.*mScreenOffTimeoutSetting=\([0-9]\{1,\}\).*/\1/p' | head -n 1)
+case "$to_ms" in ''|*[!0-9]*) to_ms=0 ;; esac
+
+remain=-1
+if [ -f "$LOGDIR/web.start" ]; then
+    st=$(cat "$LOGDIR/web.start" 2>/dev/null)
+    now=$(date +%s)
+    [ -n "$st" ] && remain=$(( st + WEB_TIMEOUT - now ))
+fi
+[ "$remain" -gt 0 ] 2>/dev/null || remain=0
+
+cfg=0
+[ -f "$CFG" ] && cfg=1
+
+# power direction (v1.4.0+fs)
+otg_online=$(cat /sys/class/power_supply/otg/online 2>/dev/null)
+case "$otg_online" in ''|*[!0-9]*) otg_online=-1 ;; esac
+usb_online=$(cat /sys/class/power_supply/usb/online 2>/dev/null)
+case "$usb_online" in ''|*[!0-9]*) usb_online=-1 ;; esac
+
+# screen wake control (v1.4.0)
+wg=0
+pgrep -f 'modules/tab_dp_watchdog/wakegate[.]sh' >/dev/null 2>&1 && wg=1
+touch_eff=0
+[ "$WAKE_GATE" = "1" ] && [ "$WAKE_GATE_TOUCH" = "1" ] && touch_eff=1
+
+printf '{"vid":"%s","pid":"%s","dp":%d,"tp_online":%d,"daemon":%d,"config":%d,"remain":%d,"screen":"%s","video":"%s","video_daemon":%d,"video_switch":%d,"hz_mode":"%s","hz_applied":%d,"hz":"%s","gate":%d,"gate_touch":%d,"gate_touch_effective":%d,"gate_daemon":%d,"timeout_enforce":%d,"screen_timeout":%d,"force_sink":%d,"otg_online":%d,"usb_online":%d}\n' \
+    "$TP_VID" "$TP_PID" "$dp" "$tp" "$daemon" "$cfg" "$remain" "$scr" "$vstate" "$vid" "$vswitch" "$HZ_MODE" "$hz_applied" "$hz" \
+    "$WAKE_GATE" "$WAKE_GATE_TOUCH" "$touch_eff" "$wg" "$TIMEOUT_ENFORCE" "$to_ms" \
+    "$FORCE_SINK" "$otg_online" "$usb_online"
