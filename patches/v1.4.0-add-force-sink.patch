@@ -26,7 +26,7 @@ index 35eb2d7..6076893 100644
 -description=监控 USB-C DP Alt Mode 显示链路：① 外接触摸屏在线而内核报 DP=0（如重启后黑屏、先插线后供电、端口卡死）时自动执行"虚拟拔插"（port_type sink→dual）强制重新协商，约 10 秒内恢复画面；② 息屏（按电源键/超时）后立即切断 DP 视频信号输出，亮屏后自动恢复，含多层异常自救（守护互检、事件丢失轮询兜底、重启后强制恢复），杜绝永久黑屏；③ 外接屏刷新率选择（60Hz / 120Hz / 自动，默认 60Hz）：通过限制 DP 像素时钟上限过滤高带宽模式，降低链路压力以消除信号临界导致的黑屏瞬断与息屏自亮，可在 Web 界面即时切换；④ 亮屏来源控制（默认开启）：只允许触摸屏点击或电源键点亮屏幕，充电状态跳变、网络/定时唤醒、系统 HDMI 唤醒锁等非用户事件引发的亮屏会在 1 秒内自动按灭；⑤ 息屏超时强制执行（默认开启）：接外接屏时三星 DisplayDeviceRepository.mHDMIWakeLock（SCREEN_DIM_WAKE_LOCK）长期持有会屏蔽系统自动息屏，模块在超过系统设定的超时时间后兜底强制休眠。点击「执行」按钮可打开 Web 配置界面（唤醒控制开关：仅触摸/电源键亮屏 + 允许触摸唤醒子开关 + 强制息屏超时；刷新率档位选择；USB 设备选择，保存后热加载；5 分钟自动关闭）。可选配置 /data/adb/tpdp/config（WAKE_GATE / WAKE_GATE_TOUCH / TIMEOUT_ENFORCE / HZ_MODE），日志 /data/adb/tpdp/log。
 +description=监控 USB-C DP Alt Mode 显示链路：① 外接触摸屏在线而内核报 DP=0（如重启后黑屏、先插线后供电、端口卡死）时自动执行"虚拟拔插"（port_type sink→dual）强制重新协商，约 10 秒内恢复画面；② 息屏（按电源键/超时）后立即切断 DP 视频信号输出，亮屏后自动恢复，含多层异常自救（守护互检、事件丢失轮询兜底、重启后强制恢复），杜绝永久黑屏；③ 外接屏刷新率选择（60Hz / 120Hz / 自动，默认 60Hz）：通过限制 DP 像素时钟上限过滤高带宽模式，降低链路压力以消除信号临界导致的黑屏瞬断与息屏自亮，可在 Web 界面即时切换；④ 亮屏来源控制（默认开启）：只允许触摸屏点击或电源键点亮屏幕，充电状态跳变、网络/定时唤醒、系统 HDMI 唤醒锁等非用户事件引发的亮屏会在 1 秒内自动按灭；⑤ 息屏超时强制执行（默认开启）：接外接屏时三星 DisplayDeviceRepository.mHDMIWakeLock（SCREEN_DIM_WAKE_LOCK）长期持有会屏蔽系统自动息屏，模块在超过系统设定的超时时间后兜底强制休眠。点击「执行」按钮可打开 Web 配置界面（唤醒控制开关：仅触摸/电源键亮屏 + 允许触摸唤醒子开关 + 强制息屏超时；刷新率档位选择；USB 设备选择，保存后热加载；5 分钟自动关闭）。可选配置 /data/adb/tpdp/config（WAKE_GATE / WAKE_GATE_TOUCH / TIMEOUT_ENFORCE / HZ_MODE），日志 /data/adb/tpdp/log。⑥ 供电方向开关（v1.4.0+fs）：Web 界面新增「供电方向」卡片，打开后平板始终作为受电方，守护持续把 otg/online 压 0（内核约 1 秒会重新打开 5V 升压，故每拍复压，无超时、不自动恢复），不再用电池向外接屏反向供电；关闭即停止压制、端口交回内核（不写 otg=1，避免双源竞争导致内核重启）。为此给 restore_video 增加 VBUS 前置校验（RESTORE_REQUIRE_VBUS=1），无外部供电时不再写 hpd=1，规避无供电重复上流的 panic 路径。
 diff --git a/screenvid.sh b/screenvid.sh
-index e59bb23..e423a98 100644
+index e59bb23..3b1f8a1 100644
 --- a/screenvid.sh
 +++ b/screenvid.sh
 @@ -38,10 +38,26 @@ DP_EN=/sys/class/drm/card0-DP-1/enabled
@@ -83,19 +83,26 @@ index e59bb23..e423a98 100644
  # Is a partner (the screen) physically attached? NOTE: extcon DP is NOT usable
  # here: cutting the link via HPD makes extcon report DP=0 too, so it cannot
  # distinguish "we cut it" from "nothing is plugged in". The Type-C partner
-@@ -135,15 +164,29 @@ restore_video() {
+@@ -135,38 +164,60 @@ restore_video() {
          log "restore skipped: no partner/cable attached"
          return 2
      fi
-+    if [ "$RESTORE_REQUIRE_VBUS" = "1" ] && ! ext_vbus_ok; then
-+        rm -f "$MARKER"
-+        echo on > "$STATE_FILE"
-+        log "restore skipped: no external VBUS (usb/online=$(cat "$EXT_VBUS" 2>/dev/null)) - hpd=1 on an unsupplied port is the panic path"
-+        return 2
-+    fi
-     local i=0 ok=0
-     if ensure_hpd; then
+-    local i=0 ok=0
+-    if ensure_hpd; then
 -        while [ $i -lt 3 ]; do
++    local i=0 ok=0 use_hpd=1
++    if [ "$RESTORE_REQUIRE_VBUS" = "1" ] && ! ext_vbus_ok; then
++        # No VBUS on the port: writing hpd=1 here is the RAMDUMP panic path, so
++        # the HPD route stays off. But the sink may well be self-powered (its
++        # own DC input) and only needs a port re-attach, so go straight to the
++        # port_type fallback instead of returning and letting service.sh burn
++        # two strikes (~5s) before doing the very same thing. Measured
++        # 2026-12-03 18:21:45 wake -> 18:21:56 DP=1: 5s of that was pure
++        # strike-counting idle time.
++        use_hpd=0
++        log "restore: no external VBUS - skipping hpd, going straight to port_type replug"
++    fi
++    if [ "$use_hpd" = "1" ] && ensure_hpd; then
 +        # Force a real 0->1 edge. If hpd is already high, writing 1 is a no-op:
 +        # the kernel sees no edge, never re-trains the link, and the connector
 +        # stays "disconnected" until the port is replugged. Measured on this
@@ -116,16 +123,39 @@ index e59bb23..e423a98 100644
                  break
              fi
              i=$((i + 1))
-@@ -156,7 +199,7 @@ restore_video() {
+         done
+-    else
++    elif [ "$use_hpd" = "1" ]; then
+         log "restore: HPD node unavailable, going straight to port_type fallback"
+     fi
+ 
+     if [ "$ok" = "0" ]; then
          # fallback: full virtual replug (kills USB touch briefly, ~6-15s)
-         log "restore: HPD path failed (status=$ACT_ST), fallback to port_type replug"
+-        log "restore: HPD path failed (status=$ACT_ST), fallback to port_type replug"
++        [ "$use_hpd" = "1" ] && log "restore: HPD path failed (status=$ACT_ST), fallback to port_type replug"
++        # sink takes effect immediately (measured 0.0s disconnect), so there is
++        # nothing to wait for before writing dual back. The 4.5s that follows is
++        # the display's own DP re-training - open-loop measured on this unit, it
++        # is not something the tablet side can shorten.
          echo sink > "$TYPEC_PORT/port_type" 2>/dev/null
 -        sleep 2
-+        sleep 1
          echo dual > "$TYPEC_PORT/port_type" 2>/dev/null
          i=0
-         while [ $i -lt 15 ]; do
-@@ -243,8 +286,45 @@ tick=0
+-        while [ $i -lt 15 ]; do
++        while [ $i -lt 40 ]; do
+             refresh_actual
+             if video_actual_on; then
+                 ok=1
+-                log "video restored via port_type replug"
++                log "video restored via port_type replug (after $((i / 3))s)"
+                 break
+             fi
+-            sleep 1
++            sleep 0.3
+             i=$((i + 1))
+         done
+     fi
+@@ -243,8 +294,45 @@ tick=0
  hb_tick=0
  feed_fail=0
  feed_retry=0
@@ -171,7 +201,7 @@ index e59bb23..e423a98 100644
      # ---- supervise the main daemon (mutual watchdog) ----
      hb_tick=$((hb_tick + 1))
      if [ "$hb_tick" -ge "$HB_TICKS" ]; then
-@@ -351,13 +431,19 @@ while true; do
+@@ -351,13 +439,19 @@ while true; do
                  echo on > "$STATE_FILE"
                  slow=0
              else
@@ -197,6 +227,29 @@ index e59bb23..e423a98 100644
              fi
          fi
          last_want=$want
+diff --git a/service.sh b/service.sh
+index ed08521..f48425f 100644
+--- a/service.sh
++++ b/service.sh
+@@ -222,15 +222,15 @@ virtual_replug() {
+         log "error: cannot write sink to $TYPEC_PORT/port_type"
+         return 1
+     fi
+-    sleep 2
++    sleep 0.2
+     if ! echo dual > "$TYPEC_PORT/port_type" 2>/dev/null; then
+         log "error: cannot write dual to $TYPEC_PORT/port_type (port left in sink mode!)"
+         return 1
+     fi
+     local i=0
+-    while [ $i -lt 15 ]; do
++    while [ $i -lt 50 ]; do
+         dp_up && { log "success: DP=1, link restored"; return 0; }
+-        sleep 1
++        sleep 0.3
+         i=$((i + 1))
+     done
+     log "fail: DP still down after replug attempt"
 diff --git a/web/cgi-bin/sink b/web/cgi-bin/sink
 new file mode 100644
 index 0000000..7a8a0d3

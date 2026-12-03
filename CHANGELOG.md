@@ -43,6 +43,27 @@
 `video restored (HPD edge 0->1) ok`，DP 看门狗甚至来不及介入（`state: link healthy again
 before action`）。修改前同场景为 8 s。
 
+### 唤醒恢复提速 · 第二轮：`usb/online=0` 的工况（18:25）
+
+第一轮解决的是「有 VBUS 却被 FORCE_SINK 挡住」。第二轮针对更常见的工况：屏用**独立电源**，
+Type-C 不给平板送 VBUS（`usb/online=0`）。此时 HPD 路线被 `RESTORE_REQUIRE_VBUS` 正确地挡住
+（无 VBUS 上流就是 panic 路径），只能走 `port_type` 重枚举。这条路上原本有两段纯浪费：
+
+1. **`restore_video()` 直接 `return 2`**，把活交给 `service.sh` 的看门狗，而看门狗要数满 2 个
+   strike 才动手。实测 `18:21:45 wake` → `18:21:50 fault A` → `18:21:56 DP=1`，**11 秒**。
+   现在无 VBUS 时直接进 `port_type` 兜底，不等 strike —— 有 partner 但没 VBUS，说明屏大概率是
+   自己供电、只差一次端口重挂。
+2. **`sink` 之后 `sleep 1` 才写 `dual`**，然后每秒轮询。开环实测写 `sink` **0.0 秒**就
+   `disconnected`，那 1 秒是白等；轮询粒度也从 1 s 收到 0.3 s。`service.sh` 的
+   `virtual_replug()` 同步改成 `sleep 0.2` + 0.3 s 轮询。
+
+**4.5 秒是屏侧重训的下限**：开环只写一个 `dual`、中间不做任何等待，屏仍要 4.5 秒才
+`connected`。`dpms` 和 `enabled` 这两个更轻的 DRM 属性在 SELinux 下都是 `Permission denied`，
+已排除。平板侧能压的只有「等」和「轮询」。
+
+实测（`usb/online=0`，连测）：唤醒到 `DP=connected` **4.0 / 4.3 s**，日志
+`video restored via port_type replug (after 4s)`。修改前同工况为 11 s。
+
 ### 为什么 `RESTORE_REQUIRE_VBUS` 不是"可选加固"
 
 本开关的常态就是**屏幕没有自己的供电**。关开关的瞬间若还按老逻辑无条件写 `hpd=1`，就等于在

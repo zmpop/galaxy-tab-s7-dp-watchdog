@@ -164,14 +164,19 @@ restore_video() {
         log "restore skipped: no partner/cable attached"
         return 2
     fi
+    local i=0 ok=0 use_hpd=1
     if [ "$RESTORE_REQUIRE_VBUS" = "1" ] && ! ext_vbus_ok; then
-        rm -f "$MARKER"
-        echo on > "$STATE_FILE"
-        log "restore skipped: no external VBUS (usb/online=$(cat "$EXT_VBUS" 2>/dev/null)) - hpd=1 on an unsupplied port is the panic path"
-        return 2
+        # No VBUS on the port: writing hpd=1 here is the RAMDUMP panic path, so
+        # the HPD route stays off. But the sink may well be self-powered (its
+        # own DC input) and only needs a port re-attach, so go straight to the
+        # port_type fallback instead of returning and letting service.sh burn
+        # two strikes (~5s) before doing the very same thing. Measured
+        # 2026-12-03 18:21:45 wake -> 18:21:56 DP=1: 5s of that was pure
+        # strike-counting idle time.
+        use_hpd=0
+        log "restore: no external VBUS - skipping hpd, going straight to port_type replug"
     fi
-    local i=0 ok=0
-    if ensure_hpd; then
+    if [ "$use_hpd" = "1" ] && ensure_hpd; then
         # Force a real 0->1 edge. If hpd is already high, writing 1 is a no-op:
         # the kernel sees no edge, never re-trains the link, and the connector
         # stays "disconnected" until the port is replugged. Measured on this
@@ -191,25 +196,28 @@ restore_video() {
             fi
             i=$((i + 1))
         done
-    else
+    elif [ "$use_hpd" = "1" ]; then
         log "restore: HPD node unavailable, going straight to port_type fallback"
     fi
 
     if [ "$ok" = "0" ]; then
         # fallback: full virtual replug (kills USB touch briefly, ~6-15s)
-        log "restore: HPD path failed (status=$ACT_ST), fallback to port_type replug"
+        [ "$use_hpd" = "1" ] && log "restore: HPD path failed (status=$ACT_ST), fallback to port_type replug"
+        # sink takes effect immediately (measured 0.0s disconnect), so there is
+        # nothing to wait for before writing dual back. The 4.5s that follows is
+        # the display's own DP re-training - open-loop measured on this unit, it
+        # is not something the tablet side can shorten.
         echo sink > "$TYPEC_PORT/port_type" 2>/dev/null
-        sleep 1
         echo dual > "$TYPEC_PORT/port_type" 2>/dev/null
         i=0
-        while [ $i -lt 15 ]; do
+        while [ $i -lt 40 ]; do
             refresh_actual
             if video_actual_on; then
                 ok=1
-                log "video restored via port_type replug"
+                log "video restored via port_type replug (after $((i / 3))s)"
                 break
             fi
-            sleep 1
+            sleep 0.3
             i=$((i + 1))
         done
     fi

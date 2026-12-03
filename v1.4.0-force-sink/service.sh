@@ -222,15 +222,15 @@ virtual_replug() {
         log "error: cannot write sink to $TYPEC_PORT/port_type"
         return 1
     fi
-    sleep 2
+    sleep 0.2
     if ! echo dual > "$TYPEC_PORT/port_type" 2>/dev/null; then
         log "error: cannot write dual to $TYPEC_PORT/port_type (port left in sink mode!)"
         return 1
     fi
     local i=0
-    while [ $i -lt 15 ]; do
+    while [ $i -lt 50 ]; do
         dp_up && { log "success: DP=1, link restored"; return 0; }
-        sleep 1
+        sleep 0.3
         i=$((i + 1))
     done
     log "fail: DP still down after replug attempt"
