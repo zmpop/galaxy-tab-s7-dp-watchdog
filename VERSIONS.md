@@ -19,9 +19,9 @@
 
 | 版本 | 目录 | tag | 附件 | 字节 | sha256（前 16 位） |
 |---|---|---|---|---|---|
-| v1.4.0+fs1 | `v1.4.0-force-sink/` | `v1.4.0-fs1` | `tab_dp_watchdog-v1.4.0-fs1.zip` | 48563 | `5002f01fd016a174` |
-| v1.4.0+fs2 | `v1.4.0-fs2/` | `v1.4.0-fs2` | `tab_dp_watchdog-v1.4.0-fs2.zip` | 48862 | 见各 Release 说明 |
-| v1.4.0+fs3 | `v1.4.0-fs3/` | `v1.4.0-fs3` | `tab_dp_watchdog-v1.4.0-fs3.zip` | 49212 | 见各 Release 说明 |
+| v1.4.0+fs1 | `v1.4.0-force-sink/` | `v1.4.0-fs1` | `tab_dp_watchdog-v1.4.0-fs1.zip` | 48563 | `71f66d372a2bfb0f` |
+| v1.4.0+fs2 | `v1.4.0-fs2/` | `v1.4.0-fs2` | `tab_dp_watchdog-v1.4.0-fs2.zip` | 48862 | `7b14c2d46de8b2f8` |
+| v1.4.0+fs3 | `v1.4.0-fs3/` | `v1.4.0-fs3` | `tab_dp_watchdog-v1.4.0-fs3.zip` | 49212 | `81b0ec058f52a048` |
 
 三个版本的共同点：都是 **v1.4.0 原始骨架 + Web「供电方向」开关**，没有 1.11.x 的 `otgcut`、
 hold 锁存和软恢复阶梯。区别只在唤醒恢复速度与路径。
