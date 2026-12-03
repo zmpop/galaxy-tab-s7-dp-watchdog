@@ -1,0 +1,389 @@
+diff --git a/customize.sh b/customize.sh
+index 9099bae..44eeab1 100644
+--- a/customize.sh
++++ b/customize.sh
+@@ -24,7 +24,7 @@ fi
+ # web UI: make CGI scripts executable
+ if [ -d "$MODPATH/web" ]; then
+   set_perm_recursive "$MODPATH/web" 0 0 0755 0644
+-  for f in status devices save recover hz wake autoshut.sh; do
++  for f in status devices save recover hz wake sink autoshut.sh; do
+     [ -f "$MODPATH/web/cgi-bin/$f" ] && set_perm "$MODPATH/web/cgi-bin/$f" 0 0 0755
+   done
+   [ -f "$MODPATH/web/autoshut.sh" ] && set_perm "$MODPATH/web/autoshut.sh" 0 0 0755
+diff --git a/module.prop b/module.prop
+index 35eb2d7..6076893 100644
+--- a/module.prop
++++ b/module.prop
+@@ -1,6 +1,6 @@
+ id=tab_dp_watchdog
+ name=Tab S7 DP 显示链路看门狗 (Tab S7 DP Link Watchdog)
+-version=v1.4.0
+-versionCode=14000
++version=v1.4.0+fs1
++versionCode=14001
+ author=WorkBuddy
+-description=监控 USB-C DP Alt Mode 显示链路：① 外接触摸屏在线而内核报 DP=0（如重启后黑屏、先插线后供电、端口卡死）时自动执行"虚拟拔插"（port_type sink→dual）强制重新协商，约 10 秒内恢复画面；② 息屏（按电源键/超时）后立即切断 DP 视频信号输出，亮屏后自动恢复，含多层异常自救（守护互检、事件丢失轮询兜底、重启后强制恢复），杜绝永久黑屏；③ 外接屏刷新率选择（60Hz / 120Hz / 自动，默认 60Hz）：通过限制 DP 像素时钟上限过滤高带宽模式，降低链路压力以消除信号临界导致的黑屏瞬断与息屏自亮，可在 Web 界面即时切换；④ 亮屏来源控制（默认开启）：只允许触摸屏点击或电源键点亮屏幕，充电状态跳变、网络/定时唤醒、系统 HDMI 唤醒锁等非用户事件引发的亮屏会在 1 秒内自动按灭；⑤ 息屏超时强制执行（默认开启）：接外接屏时三星 DisplayDeviceRepository.mHDMIWakeLock（SCREEN_DIM_WAKE_LOCK）长期持有会屏蔽系统自动息屏，模块在超过系统设定的超时时间后兜底强制休眠。点击「执行」按钮可打开 Web 配置界面（唤醒控制开关：仅触摸/电源键亮屏 + 允许触摸唤醒子开关 + 强制息屏超时；刷新率档位选择；USB 设备选择，保存后热加载；5 分钟自动关闭）。可选配置 /data/adb/tpdp/config（WAKE_GATE / WAKE_GATE_TOUCH / TIMEOUT_ENFORCE / HZ_MODE），日志 /data/adb/tpdp/log。
++description=监控 USB-C DP Alt Mode 显示链路：① 外接触摸屏在线而内核报 DP=0（如重启后黑屏、先插线后供电、端口卡死）时自动执行"虚拟拔插"（port_type sink→dual）强制重新协商，约 10 秒内恢复画面；② 息屏（按电源键/超时）后立即切断 DP 视频信号输出，亮屏后自动恢复，含多层异常自救（守护互检、事件丢失轮询兜底、重启后强制恢复），杜绝永久黑屏；③ 外接屏刷新率选择（60Hz / 120Hz / 自动，默认 60Hz）：通过限制 DP 像素时钟上限过滤高带宽模式，降低链路压力以消除信号临界导致的黑屏瞬断与息屏自亮，可在 Web 界面即时切换；④ 亮屏来源控制（默认开启）：只允许触摸屏点击或电源键点亮屏幕，充电状态跳变、网络/定时唤醒、系统 HDMI 唤醒锁等非用户事件引发的亮屏会在 1 秒内自动按灭；⑤ 息屏超时强制执行（默认开启）：接外接屏时三星 DisplayDeviceRepository.mHDMIWakeLock（SCREEN_DIM_WAKE_LOCK）长期持有会屏蔽系统自动息屏，模块在超过系统设定的超时时间后兜底强制休眠。点击「执行」按钮可打开 Web 配置界面（唤醒控制开关：仅触摸/电源键亮屏 + 允许触摸唤醒子开关 + 强制息屏超时；刷新率档位选择；USB 设备选择，保存后热加载；5 分钟自动关闭）。可选配置 /data/adb/tpdp/config（WAKE_GATE / WAKE_GATE_TOUCH / TIMEOUT_ENFORCE / HZ_MODE），日志 /data/adb/tpdp/log。⑥ 供电方向开关（v1.4.0+fs）：Web 界面新增「供电方向」卡片，打开后平板始终作为受电方，守护持续把 otg/online 压 0（内核约 1 秒会重新打开 5V 升压，故每拍复压，无超时、不自动恢复），不再用电池向外接屏反向供电；关闭即停止压制、端口交回内核（不写 otg=1，避免双源竞争导致内核重启）。为此给 restore_video 增加 VBUS 前置校验（RESTORE_REQUIRE_VBUS=1），无外部供电时不再写 hpd=1，规避无供电重复上流的 panic 路径。
+diff --git a/screenvid.sh b/screenvid.sh
+index e59bb23..d6ec587 100644
+--- a/screenvid.sh
++++ b/screenvid.sh
+@@ -38,10 +38,26 @@ DP_EN=/sys/class/drm/card0-DP-1/enabled
+ EXTCON_STATE=/sys/class/extcon/extcon0/state
+ PARTNER_DIR=/sys/class/typec/port0-partner
+ TYPEC_PORT=/sys/class/typec/port0
++OTG_ONLINE=/sys/class/power_supply/otg/online
++EXT_VBUS=/sys/class/power_supply/usb/online
+ POLL_TICKS_ON=15        # while video is ON:  full poll every 15 ticks (s)
+ POLL_TICKS_OFF=3        # while video is OFF: full poll every 3 ticks (s)
+ VIDEO_MAX_FAIL=5        # consecutive cut failures -> stop cutting (keep ON)
+ RESTORE_RETRY_TICKS=10  # retry interval for a failed restore (s)
++# ---- "always a sink" switch (v1.4.0+fs) ----
++# FORCE_SINK=1: the tablet must never act as a power Source. The daemon pins
++# otg/online=0 on every tick with no timeout, so the port can never feed the
++# external screen (or any USB device) from the battery. Only otg/online works
++# here: max77705 rejects port_type=sink with "invalid typec_role" while a
++# partner is attached, so port_type is not an option.
++FORCE_SINK=0
++FS_CFG_TICKS=3          # re-read FORCE_SINK from the config every N ticks (~3s)
++# Writing hpd=1 on a port that has no external VBUS re-streams DP on an
++# unsupplied sink - the documented kernel-panic path. With the switch on, a
++# cold screen (no supply of its own) is the *normal* state, so this guard is
++# what keeps "switch off" from turning into a crash. Set to 0 to restore the
++# original v1.4.0 behaviour.
++RESTORE_REQUIRE_VBUS=1
+ HB_TICKS=10             # heartbeat period (s)
+ STATE_FILE=$LOGDIR/video.state
+ MARKER=$LOGDIR/video_off
+@@ -51,6 +67,9 @@ EVFILE=$LOGDIR/screen.ev
+ # ------------------------------------------------------------
+ 
+ [ -f "$LOGDIR/config" ] && . "$LOGDIR/config"
++# the config is plain text written by the CGIs; never trust its values blindly
++case "$FORCE_SINK" in 0|1) ;; *) FORCE_SINK=0 ;; esac
++case "$RESTORE_REQUIRE_VBUS" in 0|1) ;; *) RESTORE_REQUIRE_VBUS=1 ;; esac
+ MODVER=$(grep '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2)
+ [ -n "$MODVER" ] || MODVER=unknown
+ 
+@@ -72,6 +91,16 @@ cable_present() {
+     grep -q 'DP=1' "$EXTCON_STATE" 2>/dev/null
+ }
+ 
++# Is the port being fed from outside? usb/online is the authoritative answer
++# (it tracks VBUS on the CC/PD path, not the DP link).
++ext_vbus_ok() {
++    local u
++    u=$(cat "$EXT_VBUS" 2>/dev/null)
++    [ -z "$u" ] && return 0          # node missing: never block on it
++    [ "$u" = "1" ] && return 0
++    return 1
++}
++
+ # Is a partner (the screen) physically attached? NOTE: extcon DP is NOT usable
+ # here: cutting the link via HPD makes extcon report DP=0 too, so it cannot
+ # distinguish "we cut it" from "nothing is plugged in". The Type-C partner
+@@ -135,6 +164,12 @@ restore_video() {
+         log "restore skipped: no partner/cable attached"
+         return 2
+     fi
++    if [ "$RESTORE_REQUIRE_VBUS" = "1" ] && ! ext_vbus_ok; then
++        rm -f "$MARKER"
++        echo on > "$STATE_FILE"
++        log "restore skipped: no external VBUS (usb/online=$(cat "$EXT_VBUS" 2>/dev/null)) - hpd=1 on an unsupplied port is the panic path"
++        return 2
++    fi
+     local i=0 ok=0
+     if ensure_hpd; then
+         while [ $i -lt 3 ]; do
+@@ -243,8 +278,45 @@ tick=0
+ hb_tick=0
+ feed_fail=0
+ feed_retry=0
++sink_notice=0
++fs_tick=0
+ 
+ while true; do
++    # ---- "always a sink" switch (v1.4.0+fs) --------------------------------
++    # FORCE_SINK=1: never feed the port, never act as Source, no timeout and no
++    # automatic release. otg/online is the only lever that actually removes the
++    # tablet's 5V (max77705 rejects port_type=sink while a partner is attached),
++    # and the kernel re-arms the 5V boost within ~1s, so it must be re-pinned
++    # every tick - a one-shot write is useless.
++    #
++    # The value is re-read from the config here: the web CGI only persists it,
++    # and restarting this daemon would tear the DP link down (black screen).
++    fs_tick=$((fs_tick + 1))
++    if [ "$fs_tick" -ge "$FS_CFG_TICKS" ]; then
++        fs_tick=0
++        _fs=$(sed -n 's/^FORCE_SINK=\([01]\).*/\1/p' "$LOGDIR/config" 2>/dev/null | tail -n 1)
++        case "$_fs" in 0|1) FORCE_SINK=$_fs ;; esac
++    fi
++    if [ "$FORCE_SINK" = "1" ]; then
++        if [ "$(cat "$OTG_ONLINE" 2>/dev/null)" != "0" ]; then
++            # read before write: every write makes the charger driver
++            # reconfigure synchronously and stretches the 1s tick to 3-7s
++            echo 0 > "$OTG_ONLINE" 2>/dev/null
++        fi
++        if [ "$sink_notice" != "1" ]; then
++            sink_notice=1
++            log "force_sink: ON - otg/online pinned to 0, the tablet will not feed the port (usb=$(cat "$EXT_VBUS" 2>/dev/null))"
++        fi
++    elif [ "$sink_notice" = "1" ]; then
++        sink_notice=0
++        # Hand the port back by simply stopping the pin. Do NOT write
++        # otg/online=1 here: measured 2026-12-03 13:31 on this platform,
++        # writing 1 while a partner supplied VBUS killed adbd + WiFi and
++        # rebooted the device. The kernel re-arms Source on its own.
++        log "force_sink: OFF - the port is back under the kernel's own role control (usb=$(cat "$EXT_VBUS" 2>/dev/null))"
++    fi
++
++
+     # ---- supervise the main daemon (mutual watchdog) ----
+     hb_tick=$((hb_tick + 1))
+     if [ "$hb_tick" -ge "$HB_TICKS" ]; then
+@@ -350,6 +422,13 @@ while true; do
+                 rm -f "$MARKER"
+                 echo on > "$STATE_FILE"
+                 slow=0
++            elif [ "$FORCE_SINK" = "1" ]; then
++                # The switch owns the port: a sink that has no supply of its own
++                # can only be dark, and hpd=1 without external VBUS is the panic
++                # path. Stay idle; the link comes back on its own once the
++                # screen's own supply returns (kernel re-runs attach).
++                rm -f "$MARKER"
++                slow=0
+             else
+                 log "screen on but video down (status=$ACT_ST src=$src) - restoring"
+                 if restore_video; then
+@@ -374,7 +453,7 @@ while true; do
+     fi
+ 
+     # ---- slow retry loop for a stuck restore ----
+-    if [ "$slow" = "1" ] && [ "$want" = "on" ]; then
++    if [ "$slow" = "1" ] && [ "$want" = "on" ] && [ "$FORCE_SINK" != "1" ]; then
+         slow_tick=$((slow_tick + 1))
+         if [ "$slow_tick" -ge "$RESTORE_RETRY_TICKS" ]; then
+             slow_tick=0
+diff --git a/web/cgi-bin/sink b/web/cgi-bin/sink
+new file mode 100644
+index 0000000..7a8a0d3
+--- /dev/null
++++ b/web/cgi-bin/sink
+@@ -0,0 +1,76 @@
++#!/system/bin/sh
++# CGI: "always a sink" switch (v1.4.0+fs).
++#
++# POST body: force_sink=0|1
++#   1 = the tablet must never act as a power Source: screenvid.sh pins
++#       otg/online=0 on every tick and holds it there with no timeout, so the
++#       port can never feed the external screen (or a USB device) from the
++#       battery. Nothing else changes - DP switching, the wake gate and the
++#       refresh cap keep working; a sink that has no supply of its own simply
++#       stays dark, which is the point.
++#   0 = default: screenvid stops pinning and the port returns to the kernel's
++#       own role control (the kernel re-arms the 5V boost by itself).
++#
++# This CGI only persists the value. screenvid.sh re-reads it from the config
++# every 3 seconds, so the switch applies without restarting the daemon
++# (a restart would tear the DP link down and black the screen).
++echo "Content-Type: application/json"
++echo ""
++
++LOGDIR=/data/adb/tpdp
++CFG=$LOGDIR/config
++mkdir -p "$LOGDIR"
++FORCE_SINK=0
++[ -f "$CFG" ] && . "$CFG" 2>/dev/null
++case "$FORCE_SINK" in 0|1) ;; *) FORCE_SINK=0 ;; esac
++
++body=""
++if [ "$REQUEST_METHOD" = "POST" ] && [ -n "$CONTENT_LENGTH" ]; then
++    body=$(dd bs=1 count="$CONTENT_LENGTH" 2>/dev/null)
++fi
++
++v=$(printf '%s' "$body" | sed -n 's/.*force_sink=\([^&]*\).*/\1/p' | head -n 1)
++if [ -z "$v" ]; then
++    printf '{"ok":false,"msg":"缺少 force_sink 参数"}'
++    exit 0
++fi
++case "$v" in
++    0|1) FORCE_SINK=$v ;;
++    *)   printf '{"ok":false,"msg":"force_sink 参数无效（需要 0 或 1）"}'; exit 0 ;;
++esac
++
++# atomic rewrite: drop our key, re-append, rename over the original, then touch
++touch "$CFG" 2>/dev/null
++tmp="$CFG.tmp"
++if [ -f "$CFG" ]; then
++    grep -v -E '^FORCE_SINK=' "$CFG" > "$tmp" 2>/dev/null
++else
++    : > "$tmp"
++fi
++printf 'FORCE_SINK=%s\n' "$FORCE_SINK" >> "$tmp"
++chmod 0600 "$tmp" 2>/dev/null
++mv -f "$tmp" "$CFG" 2>/dev/null || {
++    printf '{"ok":false,"msg":"配置文件写入失败"}'
++    exit 0
++}
++touch "$CFG" 2>/dev/null
++# fsync: a power loss right after the switch must not roll the flag back
++# (measured 2026-12-03: the rename was still in the page cache and the key
++#  vanished across a reboot).
++sync 2>/dev/null
++
++otg=$(cat /sys/class/power_supply/otg/online 2>/dev/null)
++usb=$(cat /sys/class/power_supply/usb/online 2>/dev/null)
++case "$otg" in ''|*[!0-9]*) otg=-1 ;; esac
++case "$usb" in ''|*[!0-9]*) usb=-1 ;; esac
++
++echo "$(date '+%Y-%m-%d %H:%M:%S') web: force_sink -> $FORCE_SINK (otg=$otg usb=$usb)" >> "$LOGDIR/log"
++
++if [ "$FORCE_SINK" = "1" ]; then
++    msg="已开启：平板始终保持受电方，不再向端口输出 5V（3 秒内生效）"
++else
++    msg="已关闭：端口供电方向交回内核（3 秒内生效）"
++fi
++
++printf '{"ok":true,"force_sink":%s,"otg":%s,"usb":%s,"msg":"%s"}' \
++    "$FORCE_SINK" "$otg" "$usb" "$msg"
+diff --git a/web/cgi-bin/status b/web/cgi-bin/status
+index b979b8f..3d6ef0d 100644
+--- a/web/cgi-bin/status
++++ b/web/cgi-bin/status
+@@ -7,9 +7,9 @@ LOGDIR=/data/adb/tpdp
+ CFG=$LOGDIR/config
+ TP_VID=04f3; TP_PID=8512; WEB_TIMEOUT=300; HZ_MODE=60
+ PCLK_CAP_KHZ=300000; PCLK_120_KHZ=560000
+-WAKE_GATE=1; WAKE_GATE_TOUCH=1; TIMEOUT_ENFORCE=1
++WAKE_GATE=1; WAKE_GATE_TOUCH=1; TIMEOUT_ENFORCE=1; FORCE_SINK=0
+ [ -f "$CFG" ] && . "$CFG" 2>/dev/null
+-for v in WAKE_GATE WAKE_GATE_TOUCH TIMEOUT_ENFORCE; do
++for v in WAKE_GATE WAKE_GATE_TOUCH TIMEOUT_ENFORCE FORCE_SINK; do
+     eval "val=\$$v"
+     case "$val" in 0|1) ;; *) eval "$v=1" ;; esac
+ done
+@@ -86,12 +86,19 @@ fi
+ cfg=0
+ [ -f "$CFG" ] && cfg=1
+ 
++# power direction (v1.4.0+fs)
++otg_online=$(cat /sys/class/power_supply/otg/online 2>/dev/null)
++case "$otg_online" in ''|*[!0-9]*) otg_online=-1 ;; esac
++usb_online=$(cat /sys/class/power_supply/usb/online 2>/dev/null)
++case "$usb_online" in ''|*[!0-9]*) usb_online=-1 ;; esac
++
+ # screen wake control (v1.4.0)
+ wg=0
+ pgrep -f 'modules/tab_dp_watchdog/wakegate[.]sh' >/dev/null 2>&1 && wg=1
+ touch_eff=0
+ [ "$WAKE_GATE" = "1" ] && [ "$WAKE_GATE_TOUCH" = "1" ] && touch_eff=1
+ 
+-printf '{"vid":"%s","pid":"%s","dp":%d,"tp_online":%d,"daemon":%d,"config":%d,"remain":%d,"screen":"%s","video":"%s","video_daemon":%d,"video_switch":%d,"hz_mode":"%s","hz_applied":%d,"hz":"%s","gate":%d,"gate_touch":%d,"gate_touch_effective":%d,"gate_daemon":%d,"timeout_enforce":%d,"screen_timeout":%d}\n' \
++printf '{"vid":"%s","pid":"%s","dp":%d,"tp_online":%d,"daemon":%d,"config":%d,"remain":%d,"screen":"%s","video":"%s","video_daemon":%d,"video_switch":%d,"hz_mode":"%s","hz_applied":%d,"hz":"%s","gate":%d,"gate_touch":%d,"gate_touch_effective":%d,"gate_daemon":%d,"timeout_enforce":%d,"screen_timeout":%d,"force_sink":%d,"otg_online":%d,"usb_online":%d}\n' \
+     "$TP_VID" "$TP_PID" "$dp" "$tp" "$daemon" "$cfg" "$remain" "$scr" "$vstate" "$vid" "$vswitch" "$HZ_MODE" "$hz_applied" "$hz" \
+-    "$WAKE_GATE" "$WAKE_GATE_TOUCH" "$touch_eff" "$wg" "$TIMEOUT_ENFORCE" "$to_ms"
++    "$WAKE_GATE" "$WAKE_GATE_TOUCH" "$touch_eff" "$wg" "$TIMEOUT_ENFORCE" "$to_ms" \
++    "$FORCE_SINK" "$otg_online" "$usb_online"
+diff --git a/web/index.html b/web/index.html
+index 2082112..e7c13bd 100644
+--- a/web/index.html
++++ b/web/index.html
+@@ -101,6 +101,19 @@ h1{font-size:18px}
+   <div id="wakeState" class="hzstate">唤醒控制: 读取中…</div>
+ </div>
+ 
++<div class="card">
++  <h2>供电方向</h2>
++  <p class="hint">开启后平板<b>只受电、不向外供电</b>：无论亮屏还是息屏、外屏是否已掉电，端口始终保持为受电方，绝不动用电池向外输出 5V（关闭前实测约 -1.4 至 -2.3A 反向放电）。<b>自身没有供电的外接屏会因此保持黑屏</b>，这是本开关的预期效果。关闭后端口供电方向交回内核。</p>
++  <div class="row first">
++    <div class="rtxt">
++      <span class="rt">始终作为受电方（不向外供电）</span>
++      <span class="rd" id="sinkDesc">当前：读取中…</span>
++    </div>
++    <button class="sw" id="swSink" type="button" role="switch" aria-checked="false"><span class="knob"></span></button>
++  </div>
++  <div id="sinkState" class="hzstate">供电方向: 读取中…</div>
++</div>
++
+ <div class="card">
+   <h2>外接屏刷新率</h2>
+   <p class="hint">通过限制 DP 像素时钟上限控制可选显示模式。<b>60Hz 为默认推荐档</b>：链路带宽需求减半，可消除信号临界导致的黑屏瞬断与息屏自亮；120Hz 流畅度优先，链路压力最大；自动 = 不限制，采用屏幕默认最高模式。切换时外接屏会黑屏约 3 秒，属正常现象。</p>
+@@ -152,6 +165,8 @@ var selected=null, remain=null, closed=false, hzBusy=false;
+ // wake control (v1.4.0): gate = 仅触摸/电源键亮屏, touch = 允许触摸唤醒,
+ // enforce = 强制息屏超时。touch 仅当 gate=1 时生效。
+ var wake={gate:1,touch:1,enforce:1}, wakeBusy=false, wakeLoaded=false;
++// power direction (v1.4.0+fs): on = the tablet must stay a sink forever
++var sink={on:0,busy:false};
+ 
+ function $(id){return document.getElementById(id)}
+ function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+@@ -205,6 +220,47 @@ function bindWakeSwitch(id,key){
+   });
+ }
+ 
++// ---- power direction (v1.4.0+fs) ---------------------------------------
++// The daemon owns the hardware: it pins otg/online=0 every tick with no
++// timeout. This UI only persists the flag and reports what the port says.
++function paintSink(){
++  var s=$('swSink');
++  s.classList.toggle('on',sink.on===1);
++  s.setAttribute('aria-checked',sink.on===1?'true':'false');
++  var d;
++  if(sink.busy)        d='正在切换…';
++  else if(sink.on===1) d='已开启 · 平板只受电，不对外输出 5V';
++  else                 d='已关闭 · 端口交回内核控制';
++  $('sinkDesc').textContent='当前：'+d;
++  s.disabled=closed;
++}
++
++$('swSink').addEventListener('click',function(){
++  if(closed||sink.busy)return;
++  var want=sink.on?0:1;
++  sink.busy=true; sink.on=want;      // optimistic paint, corrected by the reply
++  this.disabled=true;
++  paintSink();
++  fetch('cgi-bin/sink',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'force_sink='+want})
++   .then(function(r){return r.json()})
++   .then(function(res){
++     if(res.ok){
++       sink.on=res.force_sink;
++       toast(res.msg||'已保存',5000);
++     }else{
++       sink.on=want?0:1;              // roll back
++       toast('切换失败: '+(res.msg||'未知错误'),6000);
++     }
++     paintSink();
++   })
++   .catch(function(){sink.on=want?0:1;paintSink();toast('请求失败：服务可能已关闭',5000);showClosed()})
++   .then(function(){
++     sink.busy=false;
++     // the daemon re-reads the flag every 3s; sample the status until settled
++     var n=0, t=setInterval(function(){fetchStatus();if(++n>=4)clearInterval(t)},1000);
++   });
++});
++
+ function showClosed(){
+   if(closed)return; closed=true;
+   $('closed').style.display='flex';
+@@ -244,6 +300,20 @@ function fetchStatus(){
+     }
+     if(typeof s.remain==='number'&&s.remain>=0){remain=s.remain}
+ 
++    // ---- power direction sync ----
++    if(typeof s.force_sink==='number'&&!sink.busy){
++      sink.on=s.force_sink;
++      paintSink();
++    }
++    if(typeof s.otg_online==='number'){
++      var o=s.otg_online, u=s.usb_online;
++      var st='供电方向: '+(o===1?'<span class="badge bad">平板在向端口输出 5V</span>'
++            :(o===0?'<span class="badge ok">未输出 5V（受电方）</span>':'<span class="badge">未知</span>'));
++      st+='&nbsp;外屏供电: '+(u===1?'<span class="badge ok">已接入</span>'
++            :(u===0?'<span class="badge bad">未接入</span>':'<span class="badge">未知</span>'));
++      $('sinkState').innerHTML=st;
++    }
++
+     // ---- wake control sync ----
+     if(!wakeBusy){
+       wake.gate=(typeof s.gate==='number')?s.gate:1;

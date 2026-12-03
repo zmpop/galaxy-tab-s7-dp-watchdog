@@ -1,0 +1,78 @@
+#!/system/bin/sh
+# CGI: "always a sink" switch (v1.11.2-local5).
+#
+# POST body: force_sink=0|1
+#   1 = the tablet must never act as a power Source: screenvid pins
+#       otg/online=0 on every tick and holds it there with no timeout, so the
+#       port can never feed the screen / a USB device from the battery.
+#       Nothing else changes - DP, the wake gate and the refresh cap keep
+#       working; a sink that has no supply of its own simply stays dark.
+#   0 = default: the port goes back to the kernel's own role control, and the
+#       automatic "cut the 5V while the sink is cold" hold resumes.
+#
+# The CGI only persists the value. screenvid re-reads it from the config every
+# 3 seconds, so the switch applies without restarting the daemon (a restart
+# would tear the DP link down and black the screen).
+echo "Content-Type: application/json"
+echo ""
+
+LOGDIR=/data/adb/tpdp
+CFG=$LOGDIR/config
+mkdir -p "$LOGDIR"
+FORCE_SINK=0
+[ -f "$CFG" ] && . "$CFG" 2>/dev/null
+case "$FORCE_SINK" in 0|1) ;; *) FORCE_SINK=0 ;; esac
+
+body=""
+if [ "$REQUEST_METHOD" = "POST" ] && [ -n "$CONTENT_LENGTH" ]; then
+    body=$(dd bs=1 count="$CONTENT_LENGTH" 2>/dev/null)
+fi
+
+v=$(printf '%s' "$body" | sed -n 's/.*force_sink=\([^&]*\).*/\1/p' | head -n 1)
+if [ -z "$v" ]; then
+    printf '{"ok":false,"msg":"缺少 force_sink 参数"}'
+    exit 0
+fi
+case "$v" in
+    0|1) FORCE_SINK=$v ;;
+    *)   printf '{"ok":false,"msg":"force_sink 参数无效（需要 0 或 1）"}'; exit 0 ;;
+esac
+
+# atomic rewrite, same pattern as cgi-bin/enable: drop our key, re-append,
+# rename over the original, then touch so the mtime actually moves.
+touch "$CFG" 2>/dev/null
+tmp="$CFG.tmp"
+if [ -f "$CFG" ]; then
+    grep -v -E '^FORCE_SINK=' "$CFG" > "$tmp" 2>/dev/null
+else
+    : > "$tmp"
+fi
+printf 'FORCE_SINK=%s\n' "$FORCE_SINK" >> "$tmp"
+chmod 0600 "$tmp" 2>/dev/null
+mv -f "$tmp" "$CFG" 2>/dev/null || {
+    printf '{"ok":false,"msg":"配置文件写入失败"}'
+    exit 0
+}
+touch "$CFG" 2>/dev/null
+# A sudden power loss right after the switch must not roll the flag back.
+# Measured 2026-12-03 13:31: the config was written and verified, then the
+# device went down and came back without the FORCE_SINK key - the rename was
+# still in the page cache. fsync it before reporting success.
+sync 2>/dev/null
+
+# report what the hardware says right now; screenvid needs <=3s to act on it
+otg=$(cat /sys/class/power_supply/otg/online 2>/dev/null)
+usb=$(cat /sys/class/power_supply/usb/online 2>/dev/null)
+case "$otg" in ''|*[!0-9]*) otg=-1 ;; esac
+case "$usb" in ''|*[!0-9]*) usb=-1 ;; esac
+
+echo "$(date '+%Y-%m-%d %H:%M:%S') web: force_sink -> $FORCE_SINK (otg=$otg usb=$usb)" >> "$LOGDIR/log"
+
+if [ "$FORCE_SINK" = "1" ]; then
+    msg="已开启：平板始终保持受电方，不再向端口输出 5V（3 秒内生效）"
+else
+    msg="已关闭：端口供电方向交回内核，自动断电保持恢复（3 秒内生效）"
+fi
+
+printf '{"ok":true,"force_sink":%s,"otg":%s,"usb":%s,"msg":"%s"}' \
+    "$FORCE_SINK" "$otg" "$usb" "$msg"

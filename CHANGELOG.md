@@ -3,6 +3,69 @@
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)（MAJOR.MINOR.PATCH）。
 每个版本的完整发布说明见 [GitHub Releases](../../releases)。
 
+## v1.4.0+fs1（旁支，目录 `v1.4.0-force-sink/`）
+
+在 **v1.4.0** 上只加一个功能：Web「供电方向」开关。之所以要单独做一版，是因为 1.4.0 既没有
+`otgcut`、也没有 hold 锁存和软恢复阶梯，1.11.x 的那套改法直接搬过来是跑不起来的（配置项不存在、
+主循环结构不同、`restore_video` 没有 VBUS 前置校验）。
+
+6 处代码改动 + 4 处前端改动，逐行说明见
+[docs/FORCE_SINK-v1.4.0-改造说明.md](docs/FORCE_SINK-v1.4.0-改造说明.md)，可直接
+`git apply` 的补丁见 [patches/v1.4.0-add-force-sink.patch](patches/v1.4.0-add-force-sink.patch)。
+
+| # | 位置 | 改动 |
+|---|---|---|
+| 1 | `screenvid.sh` 节点区 | 新增 `OTG_ONLINE` / `EXT_VBUS` |
+| 2 | 参数区 | `FORCE_SINK=0`、`FS_CFG_TICKS=3`、`RESTORE_REQUIRE_VBUS=1` |
+| 3 | 配置解析后 | 值白名单校验，非法值回落默认，不信任 CGI 写入的内容 |
+| 4 | `cable_present()` 之后 | 新增 `ext_vbus_ok()`（以 `usb/online` 为准） |
+| 5 | `restore_video()` | 前置 VBUS 校验，无外部供电直接返回 2 |
+| 6 | 主循环 | 每 3 拍 `sed` 重读 `FORCE_SINK`；每拍把 `otg/online` 压 0；开关打开时跳过 restore 与慢重试 |
+| 7 | `web/` + `customize.sh` | 新增 `cgi-bin/sink`、`status` 补 3 个字段、`index.html` 加卡片；`set_perm` 白名单补 `sink` |
+
+### 为什么 `RESTORE_REQUIRE_VBUS` 不是"可选加固"
+
+本开关的常态就是**屏幕没有自己的供电**。关开关的瞬间若还按老逻辑无条件写 `hpd=1`，就等于在
+一条没有 VBUS 的链路上重新上流，正是之前 RAMDUMP 定案的那条 panic 路径。所以这个校验是开关
+能安全存在的**前提**，不是锦上添花。
+
+### 已知未加固项
+
+`service.sh` 里三处 `echo 1 > hpd`（原文件 133 / 193 / 311 行）仍未加 VBUS 校验：`hz_boot`
+的开机强制拉高、`hz_reevaluate` 的切档重枚举、以及陈旧 `video_off` 标记清理。真机实测开机时
+走的正是 `hz_boot` 那条分支（日志 `boot: DP link was down with a partner attached -> HPD
+forced high`），当时 `usb/online=1` 所以没事；但在"屏没供电、线还插着"的状态下反复重启仍会
+踩到。需要时按改造说明第 5 节的三行写法补上。
+
+## v1.11.2-local5
+
+### 修复：插回屏幕供电后画面不恢复
+
+**真因**：平板当时已经在向屏幕输出 5V（`otg/online=1`）。屏幕的 PD 控制器在这种状态下上电，
+CC 会被锁成 Rd（sink），不再声明 Rp —— VBUS 永不到来，内核也不会再跑 USBPD/VDM 重新协商。
+此时无论怎么写 `hpd`，都只是在一条死链上做重训。
+
+**改法**：无外部 VBUS 期间持续压住 `otg/online=0`，让屏幕彻底掉电冷启动、自己作为 Source
+上线，内核走正常 attach 自动恢复。
+
+- **hold 锁存**：断电保持一旦建立，partner 消失不再撤销。此前 partner 恰好是被模块自己的
+  断电动作抹掉的，`link_present()` 误判成"拔线"，于是每 10 秒自动还一次 5V，屏幕从未真正
+  冷启动，恢复要等十几秒。现在只有 VBUS 回来或 partner 连续消失 180 秒才释放。
+- **`force_retrain()`**：VBUS 回来后强制 `hpd 1→0→1`（最多 2 次）。`pclk>0` 只能证明编码器
+  还在输出，不能证明屏在接收——判活必须看真实重训结果。
+- **`hold_pin()`**：写前先读 `otg/online`，非 0 才写 0。无条件每拍写会触发充电驱动重配置，
+  把 1 秒节拍拖到 3–7 秒。
+
+### 新增：Web「供电方向」开关（`FORCE_SINK=0|1`）
+
+打开后平板永久保持受电方，不向外输出 5V，**无超时、不自动恢复**；关闭只停止压制、端口交回
+内核，**绝不写 `otg/online=1`**（有 partner 供电时写 1 会造成双源竞争，本机实测触发内核重启）。
+
+### 打包
+
+`tab_dp_watchdog-v1.11.2-local5.zip`（21 文件，`magisk --install-module` exit 0 验证）。
+`customize.sh` 的 `chmod` 白名单补入 `web/cgi-bin/sink`，漏了会 403。
+
 ## v1.11.1
 
 ### 修复：外接屏变黑且唤不回来，只能重启

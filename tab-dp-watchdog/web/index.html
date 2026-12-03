@@ -86,6 +86,19 @@ body.modoff .dep{opacity:.42;pointer-events:none}
 </div>
 
 <div class="card dep">
+  <h2>供电方向</h2>
+  <p class="hint">开启后平板<b>只受电、不向外供电</b>：无论亮屏还是息屏、外屏是否已掉电，端口始终保持为受电方，绝不用电池向外输出 5V（关闭前实测约 -1.4 至 -2.3A 反向放电）。<b>自身没有供电的外接屏会因此保持黑屏</b>，这是本开关的预期效果。关闭后恢复自动断电保持逻辑，端口供电方向交回内核。</p>
+  <div class="row first">
+    <div class="rtxt">
+      <span class="rt">始终作为受电方（不向外供电）</span>
+      <span class="rd" id="sinkDesc">当前：读取中…</span>
+    </div>
+    <button class="sw" id="swSink" type="button" role="switch" aria-checked="false"><span class="knob"></span></button>
+  </div>
+  <div id="sinkState" class="hzstate">供电方向: 读取中…</div>
+</div>
+
+<div class="card dep">
   <h2>屏幕唤醒控制</h2>
   <p class="hint">接外接屏时三星系统会长期持有 HDMI 唤醒锁（SCREEN_DIM_WAKE_LOCK），既会让充电状态跳变、网络/定时唤醒等非用户事件点亮屏幕，也会让系统「自动息屏」失效。下面的开关由模块在本机侧接管这两件事，切换立即生效（无需重启）。</p>
 
@@ -169,6 +182,8 @@ var selected=null, remain=null, closed=false, hzBusy=false;
 var wake={gate:1,touch:1,enforce:1}, wakeBusy=false, wakeLoaded=false;
 // master switch (v1.10.0): on = module active, engines = daemons alive now
 var en={on:1,busy:false,engines:-1};
+// power direction (v1.11.2-local5): on = the tablet must stay a sink forever
+var sink={on:0,busy:false};
 
 function $(id){return document.getElementById(id)}
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
@@ -268,6 +283,48 @@ $('swEnable').addEventListener('click',function(){
    });
 });
 
+// ---- power direction (v1.11.2-local5) -----------------------------------
+// on = the tablet must never act as a Source. The daemon pins otg/online=0 on
+// every tick with no timeout; this UI only persists the flag and reports what
+// the hardware says, because otg/online is the authoritative answer.
+function paintSink(){
+  var s=$('swSink');
+  s.classList.toggle('on',sink.on===1);
+  s.setAttribute('aria-checked',sink.on===1?'true':'false');
+  var d;
+  if(sink.busy)        d='正在切换…';
+  else if(sink.on===1) d='已开启 · 平板只受电，不对外输出 5V';
+  else                 d='已关闭 · 自动断电保持生效';
+  $('sinkDesc').textContent='当前：'+d;
+}
+
+$('swSink').addEventListener('click',function(){
+  if(closed||sink.busy)return;
+  var want=sink.on?0:1;
+  sink.busy=true; sink.on=want;      // optimistic paint, corrected by the reply
+  this.disabled=true;
+  paintSink();
+  fetch('cgi-bin/sink',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'force_sink='+want})
+   .then(function(r){return r.json()})
+   .then(function(res){
+     if(res.ok){
+       sink.on=res.force_sink;
+       toast(res.msg||'已保存',5000);
+     }else{
+       sink.on=want?0:1;              // roll back
+       toast('切换失败: '+(res.msg||'未知错误'),6000);
+     }
+     paintSink();
+   })
+   .catch(function(){sink.on=want?0:1;paintSink();toast('请求失败：服务可能已关闭',5000);showClosed()})
+   .then(function(){
+     sink.busy=false;
+     var me=$('swSink'); me.disabled=closed;
+     // the daemon re-reads the flag every 3s; sample the status until settled
+     var n=0, t=setInterval(function(){fetchStatus();if(++n>=4)clearInterval(t)},1000);
+   });
+});
+
 function showClosed(){
   if(closed)return; closed=true;
   $('closed').style.display='flex';
@@ -318,6 +375,20 @@ function fetchStatus(){
       en.on=s.enabled;
       en.engines=(typeof s.engines==='number')?s.engines:-1;
       paintEnable();
+    }
+
+    // ---- power direction sync (v1.11.2-local5) ----
+    if(typeof s.force_sink==='number'&&!sink.busy){
+      sink.on=s.force_sink;
+      paintSink();
+    }
+    if(typeof s.otg_online==='number'){
+      var o=s.otg_online, u=s.usb_online;
+      var st='供电方向: '+(o===1?'<span class="badge bad">平板在向端口输出 5V</span>'
+            :(o===0?'<span class="badge ok">未输出 5V（受电方）</span>':'<span class="badge">未知</span>'));
+      st+='&nbsp;外屏供电: '+(u===1?'<span class="badge ok">已接入</span>'
+            :(u===0?'<span class="badge bad">未接入</span>':'<span class="badge">未知</span>'));
+      $('sinkState').innerHTML=st;
     }
 
     // ---- wake control sync ----

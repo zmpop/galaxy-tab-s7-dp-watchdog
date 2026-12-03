@@ -10,6 +10,7 @@ ui_print "- action:  port_type sink->dual virtual replug"
 ui_print ""
 ui_print "Logs:   /data/adb/tpdp/log"
 ui_print "Config: /data/adb/tpdp/config (optional)"
+ui_print "供电开关: Web 界面「始终作为受电方」(FORCE_SINK=0|1)"
 ui_print "设备选择界面: Magisk 模块的「执行」按钮"
 ui_print "Delete /data/adb/tpdp on uninstall."
 ui_print ""
@@ -40,7 +41,7 @@ done
 # web UI: make CGI scripts executable
 if [ -d "$MODPATH/web" ]; then
   set_perm_recursive "$MODPATH/web" 0 0 0755 0644
-  for f in status devices save recover hz wake enable autoshut.sh; do
+  for f in status devices save recover hz wake enable sink autoshut.sh; do
     [ -f "$MODPATH/web/cgi-bin/$f" ] && set_perm "$MODPATH/web/cgi-bin/$f" 0 0 0755
   done
   [ -f "$MODPATH/web/autoshut.sh" ] && set_perm "$MODPATH/web/autoshut.sh" 0 0 0755

@@ -2,7 +2,7 @@
 
 **Magisk module — Samsung Galaxy Tab S7 USB-C DP Alt Mode 外接屏断链自动恢复看门狗**
 
-[![Release](https://img.shields.io/badge/release-v1.11.1-blue)](../../releases)
+[![Release](https://img.shields.io/badge/release-v1.11.2-blue)](../../releases)
 [![Platform](https://img.shields.io/badge/device-SM--T870%2FT970%20(SM8250)-green)](#兼容性)
 [![Root](https://img.shields.io/badge/requires-Magisk%20root-orange)](#安装)
 
@@ -11,6 +11,23 @@
 Galaxy Tab S7（Snapdragon 865+ / SM8250）通过 USB-C 一线通（DP Alt Mode）外接触摸屏时，存在一类"黑屏后必须物理重新拔插线缆才能恢复"的顽固问题。本模块以 root 守护进程方式监视 DP 链路状态，在断链发生时自动执行**软件级虚拟拔插**（Type-C `port_type` 切换），强制 CC/PD/VDM/DP 全链路重新协商，无需任何物理操作即可恢复画面与触摸。
 
 实测闭环验证：重启后黑屏场景，开机 25 秒检出故障、6 秒完成恢复（2560×1600@120Hz + 触摸完整恢复）。
+
+## 两个版本
+
+| 目录 | 版本 | 说明 |
+|---|---|---|
+| [`tab-dp-watchdog/`](tab-dp-watchdog/) | **v1.11.2-local5** | 主线。完整功能：otgcut 断电、hold 锁存、软恢复阶梯、1.11.1 的防黑屏保护，外加「供电方向」开关 |
+| [`v1.4.0-force-sink/`](v1.4.0-force-sink/) | **v1.4.0+fs1** | 旁支。在 v1.4.0 精简版上**只加**「供电方向」开关，用于老版本对照测试 |
+
+两版都装同一套 Web 界面 / 同一份 `config`，但 **1.4.0 没有 otgcut、没有 hold 锁存、没有软恢复
+阶梯**，遇到"拔屏供电后插回不恢复"只能靠 1.11.2。旁支存在的意义是隔离变量：只验证供电方向开关
+本身，不被主线的一堆恢复逻辑干扰。
+
+改动依据、逐行说明和可 `git apply` 的补丁：
+
+- [docs/FORCE_SINK-接入说明.md](docs/FORCE_SINK-接入说明.md) —— 在 1.11.x 上接入（含设计推演与踩坑）
+- [docs/FORCE_SINK-v1.4.0-改造说明.md](docs/FORCE_SINK-v1.4.0-改造说明.md) —— 在 1.4.0 上接入（6 处改动 + 验证记录）
+- [patches/v1.4.0-add-force-sink.patch](patches/v1.4.0-add-force-sink.patch)
 
 ## 覆盖的故障场景
 

@@ -143,6 +143,18 @@ BAT_CUR=/sys/class/power_supply/battery/current_now
 DP_DEBUG=/sys/kernel/debug/drm_dp/dp_debug
 PD_SETTLE=4             # seconds to let the PD contract settle after VBUS returns
 PD_REPAIR=1             # 1 = health-check (and repair) once PD has settled
+# ---- source hold (v1.11.2-local3) ----
+# On this device the sink cannot run without its own supply (measured: with the
+# supply pulled the panel stays dark no matter what the encoder does). So
+# usb/online=0 with the screen on means the sink is dark AND the tablet is
+# feeding it for nothing - and that feeding is exactly what latches the sink's
+# PD into Rd, so it never asserts Rp when its own supply comes back.
+SOURCE_RELEASE=1        # 1 = hold otg/online=0 while the screen is on and VBUS is absent
+HOLD_REASSERT=2         # re-pin the hold every N seconds (the kernel re-arms Source)
+HOLD_MAX=180            # seconds a hold survives with no partner before we call it a pulled cable
+FORCE_SINK=0            # web switch: 1 = the tablet must never be a Source (pin otg/online=0 forever)
+PD_SETTLE_FAST=2        # settle used when a hold is released (the sink was cold)
+HOLD_ARMED=$LOGDIR/hold.armed   # remembers "this port carries a real DP sink"
 # ---- sink gate (v1.8.0) ----
 # When the screen's own PD supply disappears the DRP flips to Attached.SRC and
 # the tablet starts feeding the screen ~1.6-1.9A from its battery. Measured on
@@ -590,6 +602,90 @@ restore_video() {
     return 1
 }
 
+# ---- v1.11.2-local: force a real DP re-train after the sink lost power -----
+# pclk is the ENCODER's pixel clock, not proof that the sink is listening.
+# Measured on this unit (SM-T970, 2026-12-03): with the screen's own PD supply
+# pulled, the tablet stayed Source and kept feeding the sink 1.4-3.0A; the sink
+# reset, then came back on the tablet's 5V and the link re-streamed by itself
+# (pclk 0 -> 537260, no action from us). When the sink's own supply was plugged
+# back in, the sink reset a second time (power-path switch) but the encoder kept
+# running - status=connected enabled=enabled pclk=537260 - so the main loop took
+# the "PD settled, link healthy - nothing to do" branch and never retrained.
+# Result: a black panel with a perfectly healthy-looking encoder.
+#
+# The only lever that re-runs AUX / EDID / link training while the cable stays
+# attached is the HPD 1->0->1 edge (verified in dmesg: host_init -> aux_init ->
+# secdp_EDID -> link_train #1/#2 -> display_enable). port_type cannot do it here
+# because max77705 rejects "sink" with "invalid typec_role" while a partner is
+# attached. So: one forced edge after every VBUS-loss episode, before judging.
+force_retrain() {
+    local attempt=0
+    ensure_hpd || return 1
+    ext_vbus_ok || return 1
+    refresh_actual
+    while [ "$attempt" -lt 2 ]; do
+        ext_vbus_ok || return 1
+        log "retrain: forced HPD 1->0 (attempt $((attempt + 1))/2, pclk=$(dp_pclk) status=$ACT_ST enabled=$ACT_EN) - pclk alone cannot prove the sink is alive"
+        echo 0 > "$HPD_NODE" 2>/dev/null
+        sleep 1
+        if ! ext_vbus_ok; then
+            log "retrain ABORTED before hpd=1: external VBUS gone ($(vbus_evidence)) - keeping the link down (panic path)"
+            touch "$MARKER"
+            echo off > "$STATE_FILE"
+            vbus_notice=1
+            vbus_wait=1
+            return 2
+        fi
+        echo 1 > "$HPD_NODE" 2>/dev/null
+        sleep 3
+        refresh_actual
+        if video_actual_on; then
+            log "retrain: link back after forced HPD edge (pclk=$(dp_pclk))"
+            return 0
+        fi
+        log "retrain: still dark after HPD edge (status=$ACT_ST enabled=$ACT_EN pclk=$(dp_pclk))"
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt 2 ] && sleep 2
+    done
+    return 1
+}
+
+# v1.11.2-local3 - hold the port depowered instead of cycling it.
+#
+# v1.11.2-local2 cut the tablet's 5V for up to 6s and restored it on failure,
+# with a 20s cooldown. Measured 13:02-13:03: the sink only asserted Rp 5s AFTER
+# the cut (its own PD controller restarts), and the cooldown added up to 20s of
+# blind waiting. Worst case ~31s from plugging the supply back to a picture.
+#
+# Holding otg=0 instead keeps the sink completely cold. When the user plugs its
+# supply back the sink boots as a Source, asserts Rp on its own and VBUS just
+# appears - no cut/restore cycle, no cooldown, and the tablet only has to watch
+# usb/online (one sysfs read per tick). hpd is pinned low at the same time so
+# the eventual attach runs a clean host_init + link training instead of poking
+# a stale encoder.
+#
+# Gate: only for a real display sink. A plain USB device on this port must keep
+# its 5V, so the hold is armed only when DP was enumerated or the encoder was
+# still clocking, and that fact is remembered in a file across restarts.
+hold_ok() {
+    [ "$ACT_ST" != "disconnected" ] && return 0
+    local p
+    p=$(dp_pclk)
+    case "$p" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$p" -gt 0 ]
+}
+
+hold_pin() {
+    # Only the 5V. Measured 13:02:35: the moment the tablet stops feeding the
+    # port, the driver tears the DP link down by itself (status=disconnected
+    # enabled=disabled pclk=0), so no hpd write is needed here - and writing
+    # hpd into a sink that has no supply at all is the known panic path.
+    # Skip the write when it is already 0: each write makes the charger driver
+    # reconfigure synchronously and that stalls the 1s main tick.
+    [ "$(cat "$OTG_ONLINE" 2>/dev/null)" = "0" ] && return 0
+    echo 0 > "$OTG_ONLINE" 2>/dev/null
+}
+
 # ---- main ---------------------------------------------------------------
 
 if [ "$VIDEO_SWITCH" != "1" ]; then
@@ -655,6 +751,14 @@ feed_retry=0
 vbus_notice=0
 vbus_wait=0
 vbus_cut=0
+vbus_had_loss=0        # v1.11.2-local: a VBUS loss happened -> force a re-train on return
+hold_state=0           # v1.11.2-local3: 1 = port held depowered while the sink is cold
+hold_next=0
+hold_since=0
+hold_lost_since=0      # v1.11.2-local4: when the partner vanished during a hold
+sink_notice=0          # v1.11.2-local5: FORCE_SINK edge already logged
+cfg_tick=0             # v1.11.2-local5: config re-read cadence for FORCE_SINK
+hold_release=0         # 1 = the next PD-settled pass must use the fast hpd=1 path
 restore_fail=0
 # seed the stabiliser so the very first poll is trusted: otherwise a daemon
 # start while VBUS is present would log a bogus "VBUS gone" edge.
@@ -673,6 +777,39 @@ if gate_is_on; then
 fi
 
 while true; do
+    # ---- v1.11.2-local5: "always a sink" web switch -----------------------
+    # FORCE_SINK=1 means the user wants the tablet to stay a power SINK no
+    # matter what: never feed the port, never act as Source, no timeout and no
+    # release. This is the only lever that actually removes the tablet's 5V -
+    # max77705 rejects port_type=sink ("invalid typec_role") while a partner is
+    # attached, so otg/online is what we pin.
+    #
+    # The value lives in the config, so re-read it here: the web CGI only
+    # persists it, and restarting this daemon would tear the DP link down.
+    cfg_tick=$(( ${cfg_tick:-0} + 1 ))
+    if [ "$cfg_tick" -ge 3 ]; then
+        cfg_tick=0
+        _fs=$(sed -n 's/^FORCE_SINK=\([01]\).*/\1/p' "$LOGDIR/config" 2>/dev/null | tail -n 1)
+        case "$_fs" in 0|1) FORCE_SINK=$_fs ;; esac
+    fi
+    if [ "$FORCE_SINK" = "1" ]; then
+        if [ "$(cat "$OTG_ONLINE" 2>/dev/null)" != "0" ]; then
+            echo 0 > "$OTG_ONLINE" 2>/dev/null
+        fi
+        if [ "$sink_notice" != "1" ]; then
+            sink_notice=1
+            log "force_sink: ON - otg/online pinned to 0, the tablet will not feed the port (usb=$(cat /sys/class/power_supply/usb/online 2>/dev/null))"
+        fi
+    elif [ "$sink_notice" = "1" ]; then
+        sink_notice=0
+        # Hand the port back to the kernel by simply stopping the pin. Do NOT
+        # write otg/online=1 here: measured 2026-12-03 13:31, writing 1 while a
+        # partner was supplying VBUS took the whole device down (adbd and WiFi
+        # died, the unit rebooted). The kernel re-arms Source on its own within
+        # a second or two once nobody is pinning it at 0.
+        log "force_sink: OFF - the port is back under the kernel's own role control (usb=$(cat /sys/class/power_supply/usb/online 2>/dev/null))"
+    fi
+
     # ---- external VBUS observation + sink gate (v1.8.0) --------------------
     # Two separate jobs here:
     #   1. link handling stays hands-off (hpd writes are inert and harmful);
@@ -688,6 +825,10 @@ while true; do
         # seconds, and a restore injected into that window is exactly what left
         # the sink black on 2026-11-26 19:18. Require VBUS_OK_STRIKES samples.
         [ "${vbus_ok_n:-0}" -ge "$VBUS_OK_STRIKES" ] && vbus_ok_now=1
+        # v1.11.2-local3: while the port is held depowered nothing writes
+        # port_type, so VBUS cannot flicker here - one sample is proof that the
+        # sink has its own supply back. Saves the 3s strike filter.
+        [ "$hold_state" = "1" ] && vbus_ok_now=1
     else
         vbus_ok_n=0
     fi
@@ -698,6 +839,7 @@ while true; do
         vbus_gone_n=$(( ${vbus_gone_n:-0} + 1 ))
         if [ "$vbus_cut" != "1" ]; then
             vbus_cut=1
+            vbus_had_loss=1
             vbus_resume=0
             screen_state
             if [ "$SCREEN_ST" = "off" ]; then
@@ -740,9 +882,25 @@ while true; do
         vbus_cut=0
         vbus_wait=0
         vbus_gone_n=0
-        vbus_resume=$(( $(date +%s) + PD_SETTLE ))
+        if [ "$hold_state" = "1" ]; then
+            # v1.11.2-local3: we cut the 5V and pinned hpd=0 ourselves, so there
+            # is no stale encoder to clear and no need to wait out the full
+            # settle window - the sink is a cold Source now.
+            hold_state=0
+            hold_release=1
+            # v1.11.2-local4: the hold trusted a single VBUS sample, so the
+            # strike counter is still 0 here. Without this the next tick sees
+            # 1 < VBUS_OK_STRIKES and logs a bogus second "VBUS gone" edge.
+            vbus_ok_n=$VBUS_OK_STRIKES
+            rm -f "$HOLD_ARMED" 2>/dev/null
+            vbus_resume=$(( $(date +%s) + PD_SETTLE_FAST ))
+            settle=$PD_SETTLE_FAST
+        else
+            vbus_resume=$(( $(date +%s) + PD_SETTLE ))
+            settle=$PD_SETTLE
+        fi
         refresh_actual
-        log "vbus: external VBUS back ($(vbus_evidence)) - status=$ACT_ST enabled=$ACT_EN pclk=$(dp_pclk); letting the PD contract settle ${PD_SETTLE}s before judging"
+        log "vbus: external VBUS back ($(vbus_evidence)) - status=$ACT_ST enabled=$ACT_EN pclk=$(dp_pclk); letting the PD contract settle ${settle}s before judging"
     fi
 
 
@@ -830,15 +988,51 @@ while true; do
     if [ "${vbus_resume:-0}" != "0" ] && [ "$(date +%s)" -ge "${vbus_resume:-0}" ]; then
         vbus_resume=0
         if [ "$PD_REPAIR" = "1" ] && [ "$(screen_want)" != "off" ]; then
-            refresh_actual
-            if video_actual_on; then
-                rm -f "$MARKER"
-                echo on > "$STATE_FILE"
-                log "vbus: PD settled, link healthy (pclk=$(dp_pclk)) - nothing to do"
-            else
-                log "vbus: PD settled but the sink is still dark (status=$ACT_ST enabled=$ACT_EN pclk=$(dp_pclk)) - repairing"
-                restore_video && slow=0 || { slow=1; slow_tick=0; }
+            # v1.11.2-local: after a VBUS-loss episode, pclk is not trustworthy -
+            # the encoder can keep clocking into a sink that reset when its own
+            # supply came back. Force one HPD edge first; only then judge.
+            retrain_rc=0
+            if [ "${hold_release:-0}" = "1" ]; then
+                # v1.11.2-local3: the hold already owns the edge (otg=0 plus
+                # hpd=0 for the whole time the sink was cold), so hpd=1 IS the
+                # 0->1 edge - no extra bounce, no full retrain unless it fails.
+                hold_release=0
+                vbus_had_loss=0
+                refresh_actual
+                if video_actual_on; then
+                    log "hold released: link came up on its own once the sink booted (pclk=$(dp_pclk))"
+                else
+                    log "hold released: asserting hpd=1 (status=$ACT_ST enabled=$ACT_EN pclk=$(dp_pclk)) - the sink is a proper Source now"
+                    restore_video
+                    refresh_actual
+                    if ! video_actual_on; then
+                        log "hold released: hpd=1 did not light it (status=$ACT_ST enabled=$ACT_EN pclk=$(dp_pclk)) - forcing a full HPD edge"
+                        force_retrain
+                        retrain_rc=$?
+                    fi
+                fi
+            elif [ "${vbus_had_loss:-0}" = "1" ]; then
+                vbus_had_loss=0
+                force_retrain
+                retrain_rc=$?
+                # VBUS vanished mid-retrain: re-arm so the next return retries
+                [ "$retrain_rc" = "2" ] && vbus_had_loss=1
             fi
+            if [ "$retrain_rc" != "2" ]; then
+                refresh_actual
+                if video_actual_on; then
+                    rm -f "$MARKER"
+                    echo on > "$STATE_FILE"
+                    log "vbus: PD settled, link healthy (pclk=$(dp_pclk)) - nothing to do"
+                else
+                    log "vbus: PD settled but the sink is still dark (status=$ACT_ST enabled=$ACT_EN pclk=$(dp_pclk)) - repairing"
+                    restore_video && slow=0 || { slow=1; slow_tick=0; }
+                fi
+            fi
+        else
+            # screen is off (or repair disabled): the wake path does its own
+            # hpd edge from the cut state, so do not carry a stale retrain flag
+            vbus_had_loss=0
         fi
     fi
 
@@ -849,7 +1043,68 @@ while true; do
         # the VBUS-free half of the restore ladder instead, and give up on the
         # cut entirely if it keeps failing.
         refresh_actual
-        if video_actual_on; then
+        # v1.11.2-local3: while the sink has no supply of its own it can only be
+        # dark, so stop feeding it from the battery and hold the port depowered.
+        # Nothing below can work anyway: no VBUS means no CC/PD contract, and
+        # hpd writes only poke a dead link. The sink comes back as a Source the
+        # moment its own supply returns - we just have to not be feeding it.
+        rel_ok=0
+        if [ "$FORCE_SINK" = "1" ]; then
+            # The switch owns the port: it is already pinned at 0V, so there is
+            # nothing to restore until the user turns it off - a sink with no
+            # supply cannot be lit by any hpd write.
+            rel_ok=1
+        elif [ "$SOURCE_RELEASE" = "1" ]; then
+            # v1.11.2-local4: never let the hold be released by its own side
+            # effect. Measured 13:14:39-13:14:59: the hold cut the 5V, the sink
+            # lost CC power ~4s later, port0-partner vanished, link_present went
+            # false and the old branch read that as "the cable was pulled" - it
+            # handed the 5V back, the sink's CC woke up on that very 5V, the
+            # partner reappeared and the whole thing oscillated every 10s.
+            # Net result: the tablet kept feeding the port (otg=1, -1.4..-2.3A)
+            # and the screen never went properly cold.
+            #
+            # So: arm only while the partner is still attached (a real DP sink),
+            # then latch the hold and release it only when either
+            #   (a) external VBUS comes back  -> the sink booted as a Source, or
+            #   (b) the partner has been gone for HOLD_MAX seconds -> the cable
+            #       really is out and a plain USB device may need the 5V.
+            now=$(date +%s)
+            if [ "$hold_state" != "1" ]; then
+                if [ ! -e "$HOLD_ARMED" ] && partner_present && hold_ok; then
+                    touch "$HOLD_ARMED" 2>/dev/null
+                fi
+                if [ -e "$HOLD_ARMED" ]; then
+                    hold_state=1
+                    hold_since=$now
+                    hold_next=0
+                    hold_lost_since=0
+                    log "hold: sink has no supply of its own (usb=0 $(vbus_evidence)) - 5V cut and held off so the sink can boot as a Source"
+                fi
+            fi
+            if [ "$hold_state" = "1" ]; then
+                if partner_present; then
+                    hold_lost_since=0
+                elif [ "${hold_lost_since:-0}" = "0" ]; then
+                    hold_lost_since=$now
+                    log "hold: partner gone after our own cut - that is the sink losing CC power, not the cable; keeping the 5V off"
+                elif [ $(( now - hold_lost_since )) -ge "$HOLD_MAX" ]; then
+                    log "hold: no partner for ${HOLD_MAX}s - treating it as an unplugged cable; giving the tablet 5V back"
+                    echo 1 > "$OTG_ONLINE" 2>/dev/null
+                    hold_state=0
+                    hold_lost_since=0
+                    rm -f "$HOLD_ARMED" 2>/dev/null
+                fi
+            fi
+            if [ "$hold_state" = "1" ] && [ "$now" -ge "${hold_next:-0}" ]; then
+                hold_next=$(( now + HOLD_REASSERT ))
+                hold_pin
+            fi
+        fi
+        [ "$hold_state" = "1" ] && rel_ok=1
+        if [ "$rel_ok" = "1" ]; then
+            :
+        elif video_actual_on; then
             if [ -f "$MARKER" ]; then
                 rm -f "$MARKER"
                 echo on > "$STATE_FILE"
@@ -857,7 +1112,11 @@ while true; do
             fi
             restore_fail=0
             last_want=$want
-        elif link_present; then
+        elif link_present && [ "$SOURCE_RELEASE" != "1" ]; then
+            # Only reachable with the v1.11.2-local2 release logic switched off:
+            # the ladder below cannot work while the sink's PD is latched (no
+            # VBUS means no contract, and port_type cannot be re-driven with a
+            # partner attached). Kept for the SOURCE_RELEASE=0 experiment.
             if soft_restore; then
                 restore_fail=0
                 last_want=$want
@@ -979,6 +1238,21 @@ while true; do
                 restore_video && slow=0
             fi
         fi
+    fi
+
+    # ---- v1.11.2-local3: remember that this port carries a display ----
+    # This marker is what makes the hold survive a daemon restart, and what
+    # keeps a plain USB device on this port from being depowered: it is only
+    # written while the DP link is actually streaming.
+    if link_present; then
+        if [ "$ACT_ST" = "connected" ] && [ "$ACT_EN" = "enabled" ] && [ ! -e "$HOLD_ARMED" ]; then
+            touch "$HOLD_ARMED" 2>/dev/null
+        fi
+    elif [ -e "$HOLD_ARMED" ] && [ "$FORCE_SINK" != "1" ]; then
+        # v1.11.2-local5: keep the marker while the user's switch is on, so
+        # turning it off falls straight back into the armed auto-hold instead
+        # of needing another DP enumeration to re-arm.
+        rm -f "$HOLD_ARMED" 2>/dev/null
     fi
 
     sleep 1

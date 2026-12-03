@@ -284,6 +284,26 @@ restore ABORTED at step1/poll: external VBUS disappeared mid-repair (...) - hold
 
 与「面具里禁用模块」的区别:那样要重启才生效,而且不会执行上面这些还原动作。
 
+## 供电方向开关(v1.11.2)
+
+界面「供电方向」卡片,或者配置 `FORCE_SINK=1`。打开后**平板永久作为受电方**,守护每拍把
+`otg/online` 压 0——内核约 1 秒会重新打开 5V 升压,所以必须持续复压,没有超时、不会自动恢复。
+
+为什么不是切 `port_type`:max77705 在 partner 挂载期间对 `port_type=sink` 报
+`invalid typec_role`,实测无效;`otg/online` 才是唯一能用的杠杆。
+
+关闭开关只**停止压制**,把端口交回内核,**绝不写 `otg/online=1`**——有 partner 正在供电时写 1
+会造成双源竞争,本机实测直接内核重启。
+
+| 行为 | 打开 | 关闭 |
+|---|---|---|
+| `otg/online` | 每拍压 0,直至关闭 | 不碰,由内核按 CC/PD 决定 |
+| 恢复阶梯 | 跳过(屏幕可能没电,拉高 HPD 就是 panic) | 正常执行 |
+| 超时/自动还原 | 无 | —— |
+
+配套的 `SOURCE_RELEASE` / `HOLD_*`(见下节配置)只解决"拔掉屏供电后画面回不来":无外部 VBUS
+期间保持断流,让屏幕彻底掉电冷启动、自己当 Source 上线,内核走正常 attach 自动恢复。
+
 ## 配置(可选)
 
 复制并编辑 `/data/adb/tpdp/config`:
@@ -336,6 +356,13 @@ CUT_RELEASE=20         # 连续几次有 VBUS 才释放
 
 # ---- 总开关(v1.10.0) ----
 ENABLED=1              # 1=启用模块, 0=完全停手(等同界面顶部开关)
+
+# ---- 供电方向(v1.11.2) ----
+FORCE_SINK=0           # 1=平板永久受电,不向端口输出 5V(无超时、不自动恢复)
+SOURCE_RELEASE=1       # 1=无外部 VBUS 期间保持 otg=0,让屏冷启动自己当 Source(修"插回不恢复")
+HOLD_REASSERT=2        # 保持期间每多少秒复压一次 otg=0
+HOLD_MAX=180           # 保持期间 partner 连续消失多少秒才判定"线真被拔了"并释放
+PD_SETTLE_FAST=2       # 保持释放后等多少秒让 PD 协商结束再恢复
 ```
 
 配置文件被修改(含从 Web 界面保存)后,守护进程会在一个轮询周期内自动重新加载。

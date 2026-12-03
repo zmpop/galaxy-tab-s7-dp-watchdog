@@ -7,12 +7,13 @@ LOGDIR=/data/adb/tpdp
 CFG=$LOGDIR/config
 TP_VID=04f3; TP_PID=8512; WEB_TIMEOUT=300; HZ_MODE=60
 PCLK_CAP_KHZ=300000; PCLK_120_KHZ=560000
-WAKE_GATE=1; WAKE_GATE_TOUCH=1; TIMEOUT_ENFORCE=1; ENABLED=1
+WAKE_GATE=1; WAKE_GATE_TOUCH=1; TIMEOUT_ENFORCE=1; ENABLED=1; FORCE_SINK=0
 [ -f "$CFG" ] && . "$CFG" 2>/dev/null
 for v in WAKE_GATE WAKE_GATE_TOUCH TIMEOUT_ENFORCE ENABLED; do
     eval "val=\$$v"
     case "$val" in 0|1) ;; *) eval "$v=1" ;; esac
 done
+case "$FORCE_SINK" in 0|1) ;; *) FORCE_SINK=0 ;; esac
 # validate HZ_MODE; map legacy LOCK60 (v1.3.2) when no HZ_MODE key exists
 case "$HZ_MODE" in
     60|120|auto) ;;
@@ -90,6 +91,9 @@ cfg=0
 # (tablet is Source, powering the screen from its own battery), -1 = unknown
 usb_online=$(cat /sys/class/power_supply/usb/online 2>/dev/null)
 case "$usb_online" in ''|*[!0-9]*) usb_online=-1 ;; esac
+# otg/online: 1 = the tablet is feeding the port, 0 = not feeding it
+otg_online=$(cat /sys/class/power_supply/otg/online 2>/dev/null)
+case "$otg_online" in ''|*[!0-9]*) otg_online=-1 ;; esac
 vbg=1
 [ "${VBUS_GUARD:-1}" = "1" ] || vbg=0
 
@@ -107,6 +111,7 @@ for e in screenvid wakegate otgcut; do
     pgrep -f "modules/tab_dp_watchdog/${e}[.]sh" >/dev/null 2>&1 && engines=$((engines + 1))
 done
 
-printf '{"vid":"%s","pid":"%s","dp":%d,"tp_online":%d,"daemon":%d,"config":%d,"remain":%d,"screen":"%s","video":"%s","video_daemon":%d,"video_switch":%d,"hz_mode":"%s","hz_applied":%d,"hz":"%s","gate":%d,"gate_touch":%d,"gate_touch_effective":%d,"gate_daemon":%d,"timeout_enforce":%d,"screen_timeout":%d,"usb_online":%d,"vbus_guard":%d,"enabled":%d,"engines":%d}\n' \
+printf '{"vid":"%s","pid":"%s","dp":%d,"tp_online":%d,"daemon":%d,"config":%d,"remain":%d,"screen":"%s","video":"%s","video_daemon":%d,"video_switch":%d,"hz_mode":"%s","hz_applied":%d,"hz":"%s","gate":%d,"gate_touch":%d,"gate_touch_effective":%d,"gate_daemon":%d,"timeout_enforce":%d,"screen_timeout":%d,"usb_online":%d,"vbus_guard":%d,"enabled":%d,"engines":%d,"force_sink":%d,"otg_online":%d}\n' \
     "$TP_VID" "$TP_PID" "$dp" "$tp" "$daemon" "$cfg" "$remain" "$scr" "$vstate" "$vid" "$vswitch" "$HZ_MODE" "$hz_applied" "$hz" \
-    "$WAKE_GATE" "$WAKE_GATE_TOUCH" "$touch_eff" "$wg" "$TIMEOUT_ENFORCE" "$to_ms" "$usb_online" "$vbg" "$ENABLED" "$engines"
+    "$WAKE_GATE" "$WAKE_GATE_TOUCH" "$touch_eff" "$wg" "$TIMEOUT_ENFORCE" "$to_ms" "$usb_online" "$vbg" "$ENABLED" "$engines" \
+    "$FORCE_SINK" "$otg_online"
